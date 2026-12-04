@@ -22,7 +22,7 @@ RUN GOARCH=${TARGETARCH} make bin/node-problem-detector bin/health-checker bin/l
 
 FROM registry.k8s.io/build-image/debian-base:bookworm-v1.0.9@sha256:628de94e72732b63ddd84a79f961ef1045779bb83edd170e8306f4ba28a511e4 AS base
 
-RUN apt-get update && apt-get dist-upgrade -y && clean-install util-linux bash libsystemd0
+RUN apt-get update && apt-get dist-upgrade -y && clean-install util-linux bash libsystemd0 curl jq
 
 # Avoid symlink of /etc/localtime.
 RUN test -h /etc/localtime && rm -f /etc/localtime && cp /usr/share/zoneinfo/UTC /etc/localtime || true
