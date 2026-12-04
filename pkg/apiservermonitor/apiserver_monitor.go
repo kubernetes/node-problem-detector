@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -27,6 +28,7 @@ import (
 
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	kube_rest "k8s.io/client-go/rest"
+	"k8s.io/client-go/util/connrotation"
 	"k8s.io/klog/v2"
 
 	"k8s.io/node-problem-detector/pkg/problemdaemon"
@@ -44,6 +46,10 @@ type apiServerMonitor struct {
 	configPath string
 	config     MonitorConfig
 	kubeConfig *kube_rest.Config
+	// connDialer and restClient are lazily initialized and accessed sequentially
+	// from monitorLoop only; checkAPIServer is not safe for concurrent callers.
+	connDialer *connrotation.Dialer
+	restClient *kube_rest.RESTClient
 	conditions []types.Condition
 	statusChan chan *types.Status
 	tomb       *tomb.Tomb
@@ -87,11 +93,9 @@ func NewAPIServerMonitorOrDie(configPath string) types.Monitor {
 	kubeConfig := kube_rest.CopyConfig(kubeclient.GlobalKubeClientConfig)
 	kubeConfig.Timeout = a.config.Timeout
 	if kubeConfig.Proxy == nil {
-		// Explicitly set Proxy so client-go's tlsTransportCache (transport/cache.go:
-		// tlsConfigKey returns uncacheable when Proxy != nil) creates a fresh
-		// http.Transport on each RESTClientFor call instead of reusing a cached
-		// transport and its already-established TCP connection. TestCheckAPIServer's
-		// new-connection assertion acts as a canary if a client-go upgrade changes this.
+		// Set Proxy to bypass client-go's transport cache (undocumented behavior
+		// when Proxy != nil). A single RESTClient with a connrotation dialer is
+		// reused to avoid per-check cert-rotation goroutines and close all sockets.
 		kubeConfig.Proxy = http.ProxyFromEnvironment
 	}
 	a.kubeConfig = kubeConfig
@@ -192,18 +196,55 @@ func (a *apiServerMonitor) runCheck(ctx context.Context) {
 	a.statusChan <- status
 }
 
-func (a *apiServerMonitor) checkAPIServer(ctx context.Context) error {
-	checkCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
-	defer cancel()
-
-	client, err := kube_rest.RESTClientFor(a.kubeConfig)
+func (a *apiServerMonitor) ensureRESTClient() error {
+	if a.restClient != nil {
+		return nil
+	}
+	cfg := kube_rest.CopyConfig(a.kubeConfig)
+	baseDial := cfg.Dial
+	if baseDial == nil {
+		// Match client-go/transport/cache.go defaults; connrotation.NewDialer(nil)
+		// panics on DialContext despite its godoc.
+		baseDial = (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	}
+	dialer := connrotation.NewDialer(baseDial)
+	cfg.Dial = dialer.DialContext
+	client, err := kube_rest.RESTClientFor(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to create REST client: %w", err)
 	}
-	if client.Client != nil {
-		defer utilnet.CloseIdleConnectionsFor(client.Client.Transport)
+	a.connDialer = dialer
+	a.restClient = client
+	return nil
+}
+
+func (a *apiServerMonitor) closeConnections() {
+	if a.restClient != nil && a.restClient.Client != nil {
+		utilnet.CloseIdleConnectionsFor(a.restClient.Client.Transport)
 	}
-	return client.Get().AbsPath("/version").Do(checkCtx).Error()
+	if a.connDialer != nil {
+		a.connDialer.CloseAll()
+	}
+}
+
+func (a *apiServerMonitor) checkAPIServer(ctx context.Context) error {
+	if err := a.ensureRESTClient(); err != nil {
+		return err
+	}
+
+	// Clear any connection that may have finished dialing right after the
+	// previous check's CloseAll(), then register LIFO defers so cancel() runs
+	// before closeConnections() evicts idle connections and forcibly closes any
+	// remaining non-idle sockets.
+	a.closeConnections()
+	defer a.closeConnections()
+	checkCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
+	defer cancel()
+
+	return a.restClient.Get().AbsPath("/version").Do(checkCtx).Error()
 }
 
 func (a *apiServerMonitor) generateStatus(checkErr error) *types.Status {

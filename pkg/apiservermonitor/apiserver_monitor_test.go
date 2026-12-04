@@ -159,51 +159,181 @@ func requireStop(t *testing.T, a *apiServerMonitor) {
 }
 
 func TestCheckAPIServer(t *testing.T) {
-	var requestedPath atomic.Value
-	var statusCode atomic.Int32
-	var newConnCount atomic.Int32
-	statusCode.Store(http.StatusOK)
+	t.Setenv("DISABLE_HTTP2", "")
 
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestedPath.Store(r.URL.Path)
-		code := int(statusCode.Load())
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		if code == http.StatusOK {
-			_, _ = w.Write([]byte(`{"major":"1","minor":"30"}`))
-		} else {
-			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"internal error","code":500}`))
-		}
-	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			newConnCount.Add(1)
-		}
+	testCases := []struct {
+		name        string
+		enableHTTP2 bool
+		wantProto   string
+	}{
+		{name: "http1", enableHTTP2: false, wantProto: "HTTP/1.1"},
+		{name: "http2", enableHTTP2: true, wantProto: "HTTP/2.0"},
 	}
-	server.StartTLS()
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requestedPath atomic.Value
+			var requestedProto atomic.Value
+			var statusCode atomic.Int32
+			var newConnCount atomic.Int32
+			statusCode.Store(http.StatusOK)
+
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestedPath.Store(r.URL.Path)
+				requestedProto.Store(r.Proto)
+				code := int(statusCode.Load())
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				if code == http.StatusOK {
+					_, _ = w.Write([]byte(`{"major":"1","minor":"30"}`))
+				} else {
+					_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"internal error","code":500}`))
+				}
+			}))
+			server.EnableHTTP2 = tc.enableHTTP2
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					newConnCount.Add(1)
+				}
+			}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			a := newTestMonitor(t, testOptions{serverURL: server.URL})
+			a.kubeConfig.Insecure = true
+
+			err := a.checkAPIServer(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, a.restClient)
+			firstClient := a.restClient
+			assert.Equal(t, "/version", requestedPath.Load())
+			assert.Equal(t, tc.wantProto, requestedProto.Load())
+			assert.Equal(t, int32(1), newConnCount.Load(), "first check should establish a new TCP connection")
+
+			// Second check should reuse the dedicated RESTClient while still establishing a fresh TCP connection.
+			err = a.checkAPIServer(t.Context())
+			require.NoError(t, err)
+			assert.Same(t, firstClient, a.restClient, "subsequent checks should reuse the same dedicated RESTClient")
+			assert.Equal(t, int32(2), newConnCount.Load(), "second check should establish a new TCP connection")
+
+			statusCode.Store(http.StatusInternalServerError)
+			err = a.checkAPIServer(t.Context())
+			require.Error(t, err)
+			assert.Same(t, firstClient, a.restClient, "failed checks should continue reusing the same dedicated RESTClient")
+			assert.Equal(t, int32(3), newConnCount.Load(), "third check should establish a new TCP connection")
+
+			server.Close()
+			err = a.checkAPIServer(t.Context())
+			require.Error(t, err)
+			assert.Same(t, firstClient, a.restClient)
+		})
+	}
+}
+
+func TestCheckAPIServerClosesTimedOutConnection(t *testing.T) {
+	t.Setenv("DISABLE_HTTP2", "")
+
+	testCases := []struct {
+		name        string
+		enableHTTP2 bool
+		wantProto   string
+	}{
+		{name: "http1", enableHTTP2: false, wantProto: "HTTP/1.1"},
+		{name: "http2", enableHTTP2: true, wantProto: "HTTP/2.0"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			unblock := make(chan struct{})
+
+			var blockRequest atomic.Bool
+			blockRequest.Store(true)
+			var handlerCalled atomic.Bool
+			var requestedProto atomic.Value
+			var newConnCount atomic.Int32
+			var closedConnCount atomic.Int32
+
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled.Store(true)
+				requestedProto.Store(r.Proto)
+				if !blockRequest.Load() {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"major":"1","minor":"30"}`))
+					return
+				}
+				// Return when the client disconnects so net/http's HTTP/1.1 serve
+				// loop can exit and report http.StateClosed; on HTTP/2, ConnState
+				// still only transitions to StateClosed if the TCP socket itself
+				// is closed (not merely on RST_STREAM).
+				select {
+				case <-r.Context().Done():
+				case <-unblock:
+				}
+			}))
+			server.EnableHTTP2 = tc.enableHTTP2
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateNew:
+					newConnCount.Add(1)
+				case http.StateClosed:
+					closedConnCount.Add(1)
+				}
+			}
+			server.StartTLS()
+			// LIFO cleanup order: unblock handler before server.Close waits on active requests.
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(unblock) })
+
+			a := newTestMonitor(t, testOptions{
+				serverURL:      server.URL,
+				invokeInterval: 500 * time.Millisecond,
+				timeout:        200 * time.Millisecond,
+			})
+			a.kubeConfig.Insecure = true
+
+			err := a.checkAPIServer(t.Context())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotNil(t, a.restClient)
+			firstClient := a.restClient
+			assert.True(t, handlerCalled.Load(), "handler should have been entered before timing out")
+			assert.Equal(t, tc.wantProto, requestedProto.Load())
+			assert.Equal(t, int32(1), newConnCount.Load())
+			require.Eventually(t, func() bool {
+				return closedConnCount.Load() == 1
+			}, testWait, 10*time.Millisecond, "timed-out non-idle connection should be actively closed")
+
+			// A follow-up healthy check should reuse the same RESTClient and open a new connection.
+			blockRequest.Store(false)
+			err = a.checkAPIServer(t.Context())
+			require.NoError(t, err)
+			assert.Same(t, firstClient, a.restClient)
+			assert.Equal(t, int32(2), newConnCount.Load(), "recovery check should establish a new TCP connection")
+		})
+	}
+}
+
+func TestCheckAPIServerPreservesCustomDial(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"major":"1","minor":"30"}`))
+	}))
 	t.Cleanup(server.Close)
+
+	var customDialCount atomic.Int32
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
 
 	a := newTestMonitor(t, testOptions{serverURL: server.URL})
 	a.kubeConfig.Insecure = true
+	a.kubeConfig.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		customDialCount.Add(1)
+		return baseDialer.DialContext(ctx, network, addr)
+	}
 
-	err := a.checkAPIServer(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, "/version", requestedPath.Load())
-	assert.Equal(t, int32(1), newConnCount.Load(), "first check should establish a new TCP connection")
-
-	// Second check should establish a fresh TCP connection rather than reusing a cached transport's connection.
-	err = a.checkAPIServer(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, int32(2), newConnCount.Load(), "second check should establish a new TCP connection")
-
-	statusCode.Store(http.StatusInternalServerError)
-	err = a.checkAPIServer(context.Background())
-	require.Error(t, err)
-	assert.Equal(t, int32(3), newConnCount.Load(), "third check should establish a new TCP connection")
-
-	server.Close()
-	err = a.checkAPIServer(context.Background())
-	require.Error(t, err)
+	require.NoError(t, a.checkAPIServer(t.Context()))
+	require.NoError(t, a.checkAPIServer(t.Context()))
+	assert.Equal(t, int32(2), customDialCount.Load(), "custom kubeConfig.Dial should be wrapped and invoked on each check")
 }
 
 func TestGenerateStatusForConditions(t *testing.T) {
