@@ -22,11 +22,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -220,5 +223,49 @@ func TestSetConditionsCachesNodeUID(t *testing.T) {
 
 	if got := client.nodeRefWithUID().UID; got != testNodeUID {
 		t.Errorf("expected SetConditions to cache UID %q, got %q", testNodeUID, got)
+	}
+}
+
+func TestSetConditionsRetries(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		firstStatus int
+		wantCalls   int32
+	}{
+		{name: "missing node is not retried", firstStatus: http.StatusNotFound, wantCalls: 1},
+		{name: "temporary failure is retried", firstStatus: http.StatusInternalServerError, wantCalls: 2},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) == 1 {
+					w.WriteHeader(testCase.firstStatus)
+					status := metav1.Status{
+						Status: metav1.StatusFailure,
+						Code:   int32(testCase.firstStatus),
+					}
+					if err := json.NewEncoder(w).Encode(status); err != nil {
+						t.Errorf("encode failure response: %v", err)
+					}
+					return
+				}
+				if err := json.NewEncoder(w).Encode(&v1.Node{}); err != nil {
+					t.Errorf("encode Node response: %v", err)
+				}
+			}))
+			defer server.Close()
+			coreClient, err := typedcorev1.NewForConfig(&rest.Config{Host: server.URL})
+			require.NoError(t, err)
+			client := newFakeProblemClient()
+			client.client = coreClient
+			err = client.SetConditions(context.Background(), []v1.NodeCondition{{Type: "TestCondition"}})
+			if testCase.firstStatus == http.StatusNotFound {
+				require.True(t, apierrors.IsNotFound(err), "expected NotFound, got %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, testCase.wantCalls, calls.Load())
+		})
 	}
 }
