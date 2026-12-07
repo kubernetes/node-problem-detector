@@ -132,6 +132,13 @@ For example, to run without auth, use the following config:
 * `--address`: The address to bind the node problem detector server.
 * `--port`: The port to bind the node problem detector server. Use 0 to disable.
 
+If a Node status update returns `NotFound`, condition reporting pauses instead
+of repeatedly retrying status writes. NPD retains the latest conditions and
+checks once per minute whether the Node exists again. When it reappears,
+reporting resumes automatically with fresh heartbeat timestamps. Condition
+changes and heartbeat ticks do not bypass this pause. Other temporary API
+failures retain their existing retry behavior.
+
 #### For Prometheus exporter
 
 * `--prometheus-address`: The address to bind the Prometheus scrape endpoint, default to `127.0.0.1`.
