@@ -2,7 +2,7 @@
 
 *APIServer Monitor* is a problem daemon in node-problem-detector that periodically checks connectivity to the Kubernetes API server (`GET /version`).
 
-Unlike regular Kubernetes clients that reuse an existing HTTP/2 connection, each poll establishes a fresh TCP+TLS connection to `kube-apiserver` and closes idle connections afterward so that network path issues (e.g., firewall rules blocking new connections or broken load balancer backends) are detected.
+Unlike regular Kubernetes clients that reuse an existing HTTP/2 connection, each poll establishes a fresh TCP+TLS connection to `kube-apiserver` and closes all connections afterward so that network path issues (e.g., firewall rules blocking new connections or broken load balancer backends) are detected.
 
 ## Scale Considerations
 
