@@ -23,6 +23,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 
@@ -36,6 +37,8 @@ const (
 	updatePeriod = 1 * time.Second
 	// resyncPeriod is the period at which condition manager does resync, only updates when needed.
 	resyncPeriod = 10 * time.Second
+	// nodeProbePeriod bounds API traffic while the Node is absent.
+	nodeProbePeriod = time.Minute
 )
 
 // ConditionManager synchronizes node conditions with the apiserver with problem client.
@@ -70,6 +73,7 @@ type conditionManager struct {
 	clock        clock.WithTicker
 	latestTry    time.Time
 	resyncNeeded bool
+	nodeAbsent   bool
 	client       problemclient.Client
 	updates      map[string]types.Condition
 	conditions   map[string]types.Condition
@@ -153,6 +157,21 @@ func (c *conditionManager) needHeartbeat() bool {
 
 // sync synchronizes node conditions with the apiserver.
 func (c *conditionManager) sync(ctx context.Context) {
+	if c.nodeAbsent {
+		if c.clock.Since(c.latestTry) < nodeProbePeriod {
+			return
+		}
+		c.latestTry = c.clock.Now()
+		if _, err := c.client.GetNode(ctx); err != nil {
+			if !apierrors.IsNotFound(err) {
+				klog.Errorf("failed to check whether node exists: %v", err)
+			}
+			return
+		}
+		c.nodeAbsent = false
+		klog.Info("Node exists again; resuming condition updates")
+	}
+
 	c.latestTry = c.clock.Now()
 	c.resyncNeeded = false
 	conditions := []v1.NodeCondition{}
@@ -161,8 +180,13 @@ func (c *conditionManager) sync(ctx context.Context) {
 	}
 	if err := c.client.SetConditions(ctx, conditions); err != nil {
 		// The conditions will be updated again in future sync
-		klog.Errorf("failed to update node conditions: %v", err)
 		c.resyncNeeded = true
+		if apierrors.IsNotFound(err) {
+			c.nodeAbsent = true
+			klog.Warningf("Node is absent; pausing condition updates and checking every %v: %v", nodeProbePeriod, err)
+		} else {
+			klog.Errorf("failed to update node conditions: %v", err)
+		}
 		return
 	}
 }
