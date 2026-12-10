@@ -1,5 +1,19 @@
 # Custom Plugin Monitor
 
+## Check outcomes
+
+For temporary rules, exit code 0 emits no event and exit code 1 emits a warning
+with the configured rule reason and plugin output. An inconclusive check does
+not confirm that the configured problem occurred: a plugin terminated by the
+monitor's deadline emits a `PluginTimeout` warning, while other exit codes and
+execution errors emit a `PluginUnknown` warning. These warnings include the
+plugin path, configured reason and available diagnostic output, even when output
+is truncated. Timeout classification is independent of the output text.
+
+Permanent rules retain their tri-state behavior: success sets the condition to
+False, exit code 1 sets it to True, and timeouts or other inconclusive outcomes
+set it to Unknown. This also applies to configurations containing both rule types.
+
 ## Configuration
 
 ### Plugin Config
