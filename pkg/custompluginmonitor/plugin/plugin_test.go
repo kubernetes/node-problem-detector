@@ -26,12 +26,10 @@ import (
 
 func TestNewPluginRun(t *testing.T) {
 	ruleTimeout := 1 * time.Second
-	timeoutExitStatus := cpmtypes.Unknown
 	ext := "sh"
 
 	if runtime.GOOS == "windows" {
 		ext = "cmd"
-		timeoutExitStatus = cpmtypes.NonOK
 	}
 
 	utMetas := map[string]struct {
@@ -93,7 +91,7 @@ func TestNewPluginRun(t *testing.T) {
 				Path:    "./test-data/sleep-3-second-with-ok-exit-status." + ext,
 				Timeout: &ruleTimeout,
 			},
-			ExitStatus: timeoutExitStatus,
+			ExitStatus: cpmtypes.Timeout,
 			Output:     `Timeout when running plugin "./test-data/sleep-3-second-with-ok-exit-status.` + ext + `": state - signal: killed. output - ""`,
 		},
 	}

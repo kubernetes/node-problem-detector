@@ -393,13 +393,19 @@ func TestGenerateStatusForConditions(t *testing.T) {
 
 func TestGenerateStatusForTemporaryProblem(t *testing.T) {
 	testCases := []struct {
-		name       string
-		exitStatus cpmtypes.Status
-		wantEvent  bool
+		name        string
+		exitStatus  cpmtypes.Status
+		wantEvent   bool
+		wantReason  string
+		wantMessage string
 	}{
 		{name: "ok produces no event", exitStatus: cpmtypes.OK, wantEvent: false},
-		{name: "non-ok produces an event", exitStatus: cpmtypes.NonOK, wantEvent: true},
-		{name: "unknown produces an event", exitStatus: cpmtypes.Unknown, wantEvent: true},
+		{name: "non-ok produces an event", exitStatus: cpmtypes.NonOK, wantEvent: true,
+			wantReason: testTempReason, wantMessage: "temporary problem detail"},
+		{name: "unknown produces an inconclusive event", exitStatus: cpmtypes.Unknown, wantEvent: true,
+			wantReason: "PluginUnknown", wantMessage: `Plugin "generic-check" (reason "TestTempProblem"): temporary problem detail`},
+		{name: "timeout produces a timeout event", exitStatus: cpmtypes.Timeout, wantEvent: true,
+			wantReason: "PluginTimeout", wantMessage: `Plugin "generic-check" (reason "TestTempProblem"): temporary problem detail`},
 	}
 
 	for _, test := range testCases {
@@ -407,7 +413,7 @@ func TestGenerateStatusForTemporaryProblem(t *testing.T) {
 			c := newTestMonitor(t, testOptions{defaultConditions: defaultTestConditions()})
 			result := cpmtypes.Result{
 				// Condition is set on purpose. A temporary rule must ignore it.
-				Rule:       &cpmtypes.CustomRule{Type: types.Temp, Condition: testCondition, Reason: testTempReason},
+				Rule:       &cpmtypes.CustomRule{Type: types.Temp, Condition: testCondition, Reason: testTempReason, Path: "generic-check"},
 				ExitStatus: test.exitStatus,
 				Message:    "temporary problem detail",
 			}
@@ -420,9 +426,8 @@ func TestGenerateStatusForTemporaryProblem(t *testing.T) {
 				require.Len(t, got.Events, 1)
 				event := got.Events[0]
 				assert.Equal(t, types.Warn, event.Severity)
-				assert.Equal(t, testTempReason, event.Reason)
-				// A temporary event carries the raw plugin output.
-				assert.Equal(t, "temporary problem detail", event.Message)
+				assert.Equal(t, test.wantReason, event.Reason)
+				assert.Equal(t, test.wantMessage, event.Message)
 				assert.False(t, event.Timestamp.IsZero())
 			}
 			// No condition may move.
@@ -491,6 +496,32 @@ func TestGenerateStatusMetrics(t *testing.T) {
 			}},
 			expectedMetrics: []metrics.Int64MetricRepresentation{
 				{Name: "problem_counter", Labels: map[string]string{"reason": testTempReason}, Value: 1},
+				{Name: "problem_gauge", Labels: map[string]string{"type": otherCondition, "reason": otherConditionOK}, Value: 0},
+				{Name: "problem_gauge", Labels: map[string]string{"type": testCondition, "reason": testConditionOK}, Value: 0},
+			},
+		},
+		{
+			name:                   "temporary unknown increments only the inconclusive counter",
+			enableMetricsReporting: true,
+			results: []cpmtypes.Result{{
+				Rule:       &cpmtypes.CustomRule{Type: types.Temp, Reason: testTempReason},
+				ExitStatus: cpmtypes.Unknown,
+			}},
+			expectedMetrics: []metrics.Int64MetricRepresentation{
+				{Name: "problem_counter", Labels: map[string]string{"reason": "PluginUnknown"}, Value: 1},
+				{Name: "problem_gauge", Labels: map[string]string{"type": otherCondition, "reason": otherConditionOK}, Value: 0},
+				{Name: "problem_gauge", Labels: map[string]string{"type": testCondition, "reason": testConditionOK}, Value: 0},
+			},
+		},
+		{
+			name:                   "temporary timeout increments only the timeout counter",
+			enableMetricsReporting: true,
+			results: []cpmtypes.Result{{
+				Rule:       &cpmtypes.CustomRule{Type: types.Temp, Reason: testTempReason},
+				ExitStatus: cpmtypes.Timeout,
+			}},
+			expectedMetrics: []metrics.Int64MetricRepresentation{
+				{Name: "problem_counter", Labels: map[string]string{"reason": "PluginTimeout"}, Value: 1},
 				{Name: "problem_gauge", Labels: map[string]string{"type": otherCondition, "reason": otherConditionOK}, Value: 0},
 				{Name: "problem_gauge", Labels: map[string]string{"type": testCondition, "reason": testConditionOK}, Value: 0},
 			},
@@ -588,6 +619,84 @@ func TestMonitorLoopReportsPluginResults(t *testing.T) {
 		assert.False(t, open, "Stop did not close the plugin result channel")
 	case <-time.After(testWait):
 		t.Fatal("Stop did not close the plugin result channel")
+	}
+}
+
+func TestPluginOutcomesInMixedConfiguration(t *testing.T) {
+	tests := []struct {
+		name        string
+		script      string
+		reason      string
+		condition   types.ConditionStatus
+		shortOutput bool
+	}{
+		{name: "success", script: "ok", condition: types.False},
+		{name: "fault", script: "non-ok", reason: testTempReason, condition: types.True},
+		{name: "explicit unknown", script: "unknown", reason: "PluginUnknown", condition: types.Unknown},
+		{name: "undefined exit code", script: "non-defined-exit-status", reason: "PluginUnknown", condition: types.Unknown},
+		{name: "execution failure", script: "non-executable", reason: "PluginUnknown", condition: types.Unknown},
+		{name: "deadline", script: "sleep-3-second-with-ok-exit-status", reason: "PluginTimeout", condition: types.Unknown},
+		{name: "deadline with truncated output", script: "sleep-3-second-with-ok-exit-status", reason: "PluginTimeout", condition: types.Unknown, shortOutput: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			timeout := "100ms"
+			rules := []*cpmtypes.CustomRule{
+				{Type: types.Temp, Reason: testTempReason, Path: testPluginScript(test.script), TimeoutString: &timeout},
+				{Type: types.Perm, Condition: testCondition, Reason: testProblemReason, Path: testPluginScript(test.script), TimeoutString: &timeout},
+			}
+			c := newTestMonitor(t, testOptions{
+				defaultConditions: defaultTestConditions(),
+				rules:             rules,
+			})
+			if test.shortOutput {
+				maxOutput := 1
+				c.config.PluginGlobalConfig.MaxOutputLength = &maxOutput
+				c.plugin = plugin.NewPlugin(c.config)
+			}
+			go c.plugin.Run()
+			t.Cleanup(c.plugin.Stop)
+			for range rules {
+				var result cpmtypes.Result
+				select {
+				case result = <-c.plugin.GetResultChan():
+				case <-time.After(testWait):
+					t.Fatal("timed out waiting for plugin result")
+				}
+				if test.shortOutput {
+					assert.Len(t, result.Message, 1)
+				}
+				got := c.generateStatus(result)
+				if result.Rule.Type == types.Temp {
+					if test.reason == "" {
+						assert.Empty(t, got.Events)
+						continue
+					}
+					require.Len(t, got.Events, 1)
+					assert.Equal(t, types.Warn, got.Events[0].Severity)
+					assert.Equal(t, test.reason, got.Events[0].Reason)
+					if test.condition == types.Unknown {
+						assert.Contains(t, got.Events[0].Message, result.Rule.Path)
+						assert.Contains(t, got.Events[0].Message, testTempReason)
+					} else {
+						assert.Equal(t, "NonOK", got.Events[0].Message)
+					}
+				} else {
+					require.Len(t, got.Conditions, 2)
+					assert.Equal(t, test.condition, got.Conditions[1].Status)
+					wantReason := testConditionOK
+					if test.condition == types.True {
+						wantReason = testProblemReason
+					}
+					assert.Equal(t, wantReason, got.Conditions[1].Reason)
+					if test.condition == types.Unknown {
+						require.Len(t, got.Events, 1)
+						assert.Equal(t, types.Info, got.Events[0].Severity)
+						assert.NotEqual(t, testProblemReason, got.Events[0].Reason)
+					}
+				}
+			}
+		})
 	}
 }
 
