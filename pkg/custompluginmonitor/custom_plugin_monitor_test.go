@@ -68,6 +68,7 @@ type testOptions struct {
 	messageChange          bool
 	enableMetricsReporting bool
 	skipInitialStatus      bool
+	concurrency            int
 }
 
 // defaultTestConditions returns two conditions. The condition under test is second.
@@ -94,6 +95,10 @@ func newTestConfig(t *testing.T, o testOptions) cpmtypes.CustomPluginConfig {
 	cfg.PluginGlobalConfig.EnableMessageChangeBasedConditionUpdate = &messageChange
 	cfg.PluginGlobalConfig.SkipInitialStatus = &skipInitialStatus
 	cfg.EnableMetricsReporting = &metricsReporting
+	if o.concurrency != 0 {
+		concurrency := o.concurrency
+		cfg.PluginGlobalConfig.Concurrency = &concurrency
+	}
 	return cfg
 }
 
@@ -558,27 +563,49 @@ func TestMonitorLoopReportsPluginResults(t *testing.T) {
 	// A one-day interval makes sure the plugin runs only once.
 	interval := 24 * time.Hour
 	intervalString := interval.String()
-	rule := &cpmtypes.CustomRule{
+	problemRule := &cpmtypes.CustomRule{
 		Type:                 types.Perm,
 		Condition:            testCondition,
 		Reason:               testProblemReason,
 		Path:                 testPluginScript("non-ok"),
 		InvokeIntervalString: &intervalString,
 	}
+	okRule := &cpmtypes.CustomRule{
+		Type:                 types.Perm,
+		Condition:            otherCondition,
+		Reason:               "OtherConditionProblem",
+		Path:                 testPluginScript("ok"),
+		InvokeIntervalString: &intervalString,
+	}
 	c := newTestMonitor(t, testOptions{
 		defaultConditions: defaultTestConditions(),
-		rules:             []*cpmtypes.CustomRule{rule},
+		rules:             []*cpmtypes.CustomRule{problemRule, okRule},
 		skipInitialStatus: true,
+		// One rule at a time, so results arrive in rule order.
+		concurrency: 1,
 	})
 	statusChan, err := c.Start()
 	require.NoError(t, err)
 
-	status := receiveStatus(t, statusChan)
-	require.Len(t, status.Conditions, 2)
-	assert.Equal(t, types.True, status.Conditions[1].Status)
-	assert.Equal(t, testProblemReason, status.Conditions[1].Reason)
-	require.Len(t, status.Events, 1)
-	assert.Equal(t, types.Warn, status.Events[0].Severity)
+	// Each condition must only be reported once its own rule has a result.
+	first := receiveStatus(t, statusChan)
+	require.Len(t, first.Conditions, 1)
+	assert.Equal(t, testCondition, first.Conditions[0].Type)
+	assert.Equal(t, types.True, first.Conditions[0].Status)
+	assert.Equal(t, testProblemReason, first.Conditions[0].Reason)
+	require.Len(t, first.Events, 1)
+	assert.Equal(t, types.Warn, first.Events[0].Severity)
+	assert.Equal(t, testProblemReason, first.Events[0].Reason)
+
+	second := receiveStatus(t, statusChan)
+	require.Len(t, second.Conditions, 2)
+	assert.Equal(t, testCondition, second.Conditions[0].Type)
+	assert.Equal(t, types.True, second.Conditions[0].Status)
+	assert.Equal(t, otherCondition, second.Conditions[1].Type)
+	assert.Equal(t, types.False, second.Conditions[1].Status)
+	assert.Equal(t, otherConditionOK, second.Conditions[1].Reason)
+	// OtherCondition is still at its default, so there is no event for it.
+	assert.Empty(t, second.Events)
 
 	requireStop(t, c)
 
