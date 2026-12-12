@@ -19,6 +19,7 @@ package systemstatsmonitor
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/stretchr/testify/assert"
@@ -112,19 +113,12 @@ func TestDiskCollectorUsageMetrics(t *testing.T) {
 	}
 }
 
-// TestDiskCollectorPercentUsedLabels pins the label schema of disk_percent_used
-// to device_name only. NPD has exported it that way since the metric was
-// introduced (the OpenCensus view aggregated by device_name), and it maps to the
-// Google-owned compute.googleapis.com/guest/disk/percent_used descriptor, which
-// can reject writes carrying undeclared label keys. Because Record now rejects
-// undeclared labels, widening the declared set is the only way collect() could
-// emit a wider schema — so the metric must accept device_name and reject more.
+// TestDiskCollectorPercentUsedLabels pins disk_percent_used to device_name only.
 func TestDiskCollectorPercentUsedLabels(t *testing.T) {
 	otelutil.ResetForTesting()
 	defer otelutil.ResetForTesting()
-	if err := otelutil.AddMetricReader(sdkmetric.NewManualReader()); err != nil {
-		t.Fatalf("Failed to add metric reader: %v", err)
-	}
+	reader := sdkmetric.NewManualReader()
+	require.NoError(t, otelutil.AddMetricReader(reader))
 	otelutil.InitializeMeterProvider()
 
 	dc := NewDiskCollectorOrDie(&ssmtypes.DiskStatsConfig{
@@ -132,14 +126,77 @@ func TestDiskCollectorPercentUsedLabels(t *testing.T) {
 			string(metrics.DiskPercentUsedID): {DisplayName: string(metrics.DiskPercentUsedID)},
 		},
 	})
+	dc.recordDiskUsage([]disk.PartitionStat{{
+		Device: "/dev/sda1", Mountpoint: t.TempDir(), Fstype: "ext4", Opts: []string{"rw"},
+	}})
 
-	// collect() records disk_percent_used keyed only by device_name.
-	if err := dc.mPercentUsed.Record(map[string]string{deviceNameLabel: "sda1"}, 42.0); err != nil {
-		t.Fatalf("recording disk_percent_used with device_name failed: %v", err)
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	for _, scope := range rm.ScopeMetrics {
+		for _, metric := range scope.Metrics {
+			if metric.Name != "disk_percent_used" {
+				continue
+			}
+			gauge, ok := metric.Data.(metricdata.Gauge[float64])
+			require.True(t, ok)
+			require.Len(t, gauge.DataPoints, 1)
+			assert.Equal(t, attribute.NewSet(attribute.String(deviceNameLabel, "sda1")), gauge.DataPoints[0].Attributes)
+			return
+		}
 	}
+	t.Fatal("disk_percent_used metric was not collected")
+}
 
-	// A wider label set must be rejected, keeping the exported schema stable.
-	if err := dc.mPercentUsed.Record(map[string]string{deviceNameLabel: "sda1", fsTypeLabel: "ext4"}, 42.0); err == nil {
-		t.Error("disk_percent_used accepted an fs_type label; its schema must stay device_name-only")
+func TestDiskCollectorPrunesRemovedDevices(t *testing.T) {
+	otelutil.ResetForTesting()
+	defer otelutil.ResetForTesting()
+	reader := sdkmetric.NewManualReader()
+	require.NoError(t, otelutil.AddMetricReader(reader))
+	otelutil.InitializeMeterProvider()
+
+	dc := NewDiskCollectorOrDie(&ssmtypes.DiskStatsConfig{
+		MetricsConfigs: map[string]ssmtypes.MetricConfig{
+			string(metrics.DiskIOTimeID): {DisplayName: string(metrics.DiskIOTimeID)},
+		},
+	})
+
+	firstSample := time.Now()
+	dc.recordIOCounters(map[string]disk.IOCountersStat{
+		"persistent": {IoTime: 10},
+		"temporary":  {IoTime: 4},
+	}, firstSample)
+
+	var first metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &first))
+	firstPoints := findDiskIOTimePoints(t, first)
+	require.Len(t, firstPoints, 2)
+
+	dc.recordIOCounters(map[string]disk.IOCountersStat{
+		"persistent": {IoTime: 15},
+	}, firstSample.Add(time.Second))
+
+	var second metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &second))
+	secondPoints := findDiskIOTimePoints(t, second)
+	require.Len(t, secondPoints, 1)
+	assert.Equal(t, int64(15), secondPoints[0].Value)
+	device, ok := secondPoints[0].Attributes.Value(attribute.Key(deviceNameLabel))
+	require.True(t, ok)
+	assert.Equal(t, "persistent", device.AsString())
+	require.Len(t, dc.ioMetrics, 1)
+}
+
+func findDiskIOTimePoints(t *testing.T, rm metricdata.ResourceMetrics) []metricdata.DataPoint[int64] {
+	t.Helper()
+	for _, scope := range rm.ScopeMetrics {
+		for _, metric := range scope.Metrics {
+			if metric.Name == "disk_io_time" {
+				sum, ok := metric.Data.(metricdata.Sum[int64])
+				require.True(t, ok)
+				return sum.DataPoints
+			}
+		}
 	}
+	t.Fatal("disk_io_time metric was not collected")
+	return nil
 }
