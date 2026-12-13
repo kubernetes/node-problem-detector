@@ -5,6 +5,7 @@ reviewers:
   - xueweiz
   - mmiranda96
   - hakman
+  - daveoy
 approvers:
   - sig-node-approvers
   - andyxning
