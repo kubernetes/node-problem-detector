@@ -400,12 +400,18 @@ func TestGenerateStatusForTemporaryProblem(t *testing.T) {
 		wantMessage string
 	}{
 		{name: "ok produces no event", exitStatus: cpmtypes.OK, wantEvent: false},
-		{name: "non-ok produces an event", exitStatus: cpmtypes.NonOK, wantEvent: true,
-			wantReason: testTempReason, wantMessage: "temporary problem detail"},
-		{name: "unknown produces an inconclusive event", exitStatus: cpmtypes.Unknown, wantEvent: true,
-			wantReason: "PluginUnknown", wantMessage: `Plugin "generic-check" (reason "TestTempProblem"): temporary problem detail`},
-		{name: "timeout produces a timeout event", exitStatus: cpmtypes.Timeout, wantEvent: true,
-			wantReason: "PluginTimeout", wantMessage: `Plugin "generic-check" (reason "TestTempProblem"): temporary problem detail`},
+		{
+			name: "non-ok produces an event", exitStatus: cpmtypes.NonOK, wantEvent: true,
+			wantReason: testTempReason, wantMessage: "temporary problem detail",
+		},
+		{
+			name: "unknown produces an inconclusive event", exitStatus: cpmtypes.Unknown, wantEvent: true,
+			wantReason: "PluginUnknown", wantMessage: `Plugin "generic-check" (reason "TestTempProblem"): temporary problem detail`,
+		},
+		{
+			name: "timeout produces a timeout event", exitStatus: cpmtypes.Timeout, wantEvent: true,
+			wantReason: "PluginTimeout", wantMessage: `Plugin "generic-check" (reason "TestTempProblem"): temporary problem detail`,
+		},
 	}
 
 	for _, test := range testCases {
