@@ -62,7 +62,7 @@ func newOTelMetric[T int64 | float64](
 		return nil, fmt.Errorf("unsupported aggregation type for metric %s: %v", name, aggregation)
 	}
 
-	instrumentName := normalizeMetricName(name)
+	instrumentName := NormalizeMetricName(name)
 	emit, err := factory(otelutil.GetGlobalMeter(), instrumentName, description, unit, aggregation)
 	if err != nil {
 		return nil, err
@@ -99,9 +99,9 @@ func (m *otelMetric[T]) Record(labelValues map[string]string, value T) error {
 	return nil
 }
 
-// normalizeMetricName preserves the naming behavior of the legacy OpenCensus
+// NormalizeMetricName preserves the naming behavior of the legacy OpenCensus
 // Prometheus exporter while producing a valid OpenTelemetry instrument name.
-func normalizeMetricName(name string) string {
+func NormalizeMetricName(name string) string {
 	const legacyNameLimit = 100
 
 	if name == "" {

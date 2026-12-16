@@ -313,8 +313,8 @@ func TestNormalizeMetricName(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := normalizeMetricName(test.name); got != test.want {
-				t.Fatalf("normalizeMetricName(%q) = %q, want %q", test.name, got, test.want)
+			if got := NormalizeMetricName(test.name); got != test.want {
+				t.Fatalf("NormalizeMetricName(%q) = %q, want %q", test.name, got, test.want)
 			}
 		})
 	}

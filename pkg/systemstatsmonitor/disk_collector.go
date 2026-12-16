@@ -20,252 +20,308 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"k8s.io/klog/v2"
 
 	ssmtypes "k8s.io/node-problem-detector/pkg/systemstatsmonitor/types"
 	"k8s.io/node-problem-detector/pkg/util/metrics"
+	otelutil "k8s.io/node-problem-detector/pkg/util/otel"
 )
 
+type diskIOStats struct {
+	last             disk.IOCountersStat
+	ioTime           uint64
+	weightedIO       uint64
+	readCount        uint64
+	writeCount       uint64
+	mergedReadCount  uint64
+	mergedWriteCount uint64
+	readBytes        uint64
+	writeBytes       uint64
+	readTime         uint64
+	writeTime        uint64
+	avgQueueLen      float64
+	hasHistory       bool
+}
+
+type diskUsageStats struct {
+	fsType       string
+	mountOptions string
+	free         int64
+	used         int64
+	usedPercent  float64
+}
+
 type diskCollector struct {
-	mIOTime         *metrics.Int64Metric
-	mWeightedIO     *metrics.Int64Metric
-	mAvgQueueLen    *metrics.Float64Metric
-	mOpsCount       *metrics.Int64Metric
-	mMergedOpsCount *metrics.Int64Metric
-	mOpsBytes       *metrics.Int64Metric
-	mOpsTime        *metrics.Int64Metric
-	mBytesUsed      *metrics.Int64Metric
-	mPercentUsed    *metrics.Float64Metric
+	mIOTime         metric.Int64ObservableCounter
+	mWeightedIO     metric.Int64ObservableCounter
+	mAvgQueueLen    metric.Float64ObservableGauge
+	mOpsCount       metric.Int64ObservableCounter
+	mMergedOpsCount metric.Int64ObservableCounter
+	mOpsBytes       metric.Int64ObservableCounter
+	mOpsTime        metric.Int64ObservableCounter
+	mBytesUsed      metric.Int64ObservableGauge
+	mPercentUsed    metric.Float64ObservableGauge
 
 	config *ssmtypes.DiskStatsConfig
 
-	lastIOTime           map[string]uint64
-	lastWeightedIO       map[string]uint64
-	lastReadCount        map[string]uint64
-	lastWriteCount       map[string]uint64
-	lastMergedReadCount  map[string]uint64
-	lastMergedWriteCount map[string]uint64
-	lastReadBytes        map[string]uint64
-	lastWriteBytes       map[string]uint64
-	lastReadTime         map[string]uint64
-	lastWriteTime        map[string]uint64
-
+	mu             sync.RWMutex
+	ioMetrics      map[string]diskIOStats
+	usageMetrics   map[string]diskUsageStats
 	lastSampleTime time.Time
+	registration   metric.Registration
 }
 
 func NewDiskCollectorOrDie(diskConfig *ssmtypes.DiskStatsConfig) *diskCollector {
-	dc := diskCollector{config: diskConfig}
+	meter := otelutil.GetGlobalMeter()
+	dc := &diskCollector{
+		config:       diskConfig,
+		ioMetrics:    make(map[string]diskIOStats),
+		usageMetrics: make(map[string]diskUsageStats),
+	}
 
-	var err error
-
-	// Use metrics.Sum aggregation method to ensure the metric is a counter/cumulative metric.
-	dc.mIOTime, err = metrics.NewInt64Metric(
-		metrics.DiskIOTimeID,
+	dc.mIOTime = newDiskInt64ObservableCounter(meter, metrics.DiskIOTimeID,
 		diskConfig.MetricsConfigs[string(metrics.DiskIOTimeID)].DisplayName,
-		"The IO time spent on the disk, in ms",
-		"ms",
-		metrics.Sum,
-		[]string{deviceNameLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for disk/io_time: %v", err)
-	}
-
-	// Use metrics.Sum aggregation method to ensure the metric is a counter/cumulative metric.
-	dc.mWeightedIO, err = metrics.NewInt64Metric(
-		metrics.DiskWeightedIOID,
+		"The IO time spent on the disk, in ms", "ms")
+	dc.mWeightedIO = newDiskInt64ObservableCounter(meter, metrics.DiskWeightedIOID,
 		diskConfig.MetricsConfigs[string(metrics.DiskWeightedIOID)].DisplayName,
-		"The weighted IO on the disk, in ms",
-		"ms",
-		metrics.Sum,
-		[]string{deviceNameLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for disk/weighted_io: %v", err)
-	}
-
-	dc.mAvgQueueLen, err = metrics.NewFloat64Metric(
-		metrics.DiskAvgQueueLenID,
+		"The weighted IO on the disk, in ms", "ms")
+	dc.mAvgQueueLen = newDiskFloat64ObservableGauge(meter, metrics.DiskAvgQueueLenID,
 		diskConfig.MetricsConfigs[string(metrics.DiskAvgQueueLenID)].DisplayName,
-		"The average queue length on the disk",
-		"1",
-		metrics.LastValue,
-		[]string{deviceNameLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for disk/avg_queue_len: %v", err)
-	}
-
-	dc.mOpsCount, err = metrics.NewInt64Metric(
-		metrics.DiskOpsCountID,
+		"The average queue length on the disk", "1")
+	dc.mOpsCount = newDiskInt64ObservableCounter(meter, metrics.DiskOpsCountID,
 		diskConfig.MetricsConfigs[string(metrics.DiskOpsCountID)].DisplayName,
-		"Disk operations count",
-		"1",
-		metrics.Sum,
-		[]string{deviceNameLabel, directionLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for %q: %v", metrics.DiskOpsCountID, err)
-	}
-
-	dc.mMergedOpsCount, err = metrics.NewInt64Metric(
-		metrics.DiskMergedOpsCountID,
+		"Disk operations count", "1")
+	dc.mMergedOpsCount = newDiskInt64ObservableCounter(meter, metrics.DiskMergedOpsCountID,
 		diskConfig.MetricsConfigs[string(metrics.DiskMergedOpsCountID)].DisplayName,
-		"Disk merged operations count",
-		"1",
-		metrics.Sum,
-		[]string{deviceNameLabel, directionLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for %q: %v", metrics.DiskMergedOpsCountID, err)
-	}
-
-	dc.mOpsBytes, err = metrics.NewInt64Metric(
-		metrics.DiskOpsBytesID,
+		"Disk merged operations count", "1")
+	dc.mOpsBytes = newDiskInt64ObservableCounter(meter, metrics.DiskOpsBytesID,
 		diskConfig.MetricsConfigs[string(metrics.DiskOpsBytesID)].DisplayName,
-		"Bytes transferred in disk operations",
-		"1",
-		metrics.Sum,
-		[]string{deviceNameLabel, directionLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for %q: %v", metrics.DiskOpsBytesID, err)
-	}
-
-	dc.mOpsTime, err = metrics.NewInt64Metric(
-		metrics.DiskOpsTimeID,
+		"Bytes transferred in disk operations", "1")
+	dc.mOpsTime = newDiskInt64ObservableCounter(meter, metrics.DiskOpsTimeID,
 		diskConfig.MetricsConfigs[string(metrics.DiskOpsTimeID)].DisplayName,
-		"Time spent in disk operations, in ms",
-		"ms",
-		metrics.Sum,
-		[]string{deviceNameLabel, directionLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for %q: %v", metrics.DiskOpsTimeID, err)
-	}
-
-	dc.mBytesUsed, err = metrics.NewInt64Metric(
-		metrics.DiskBytesUsedID,
+		"Time spent in disk operations, in ms", "ms")
+	dc.mBytesUsed = newDiskInt64ObservableGauge(meter, metrics.DiskBytesUsedID,
 		diskConfig.MetricsConfigs[string(metrics.DiskBytesUsedID)].DisplayName,
-		"Disk bytes used, in Bytes",
-		"Byte",
-		metrics.LastValue,
-		[]string{deviceNameLabel, fsTypeLabel, mountOptionLabel, stateLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for %q: %v", metrics.DiskBytesUsedID, err)
-	}
-
-	dc.mPercentUsed, err = metrics.NewFloat64Metric(
-		metrics.DiskPercentUsedID,
+		"Disk bytes used, in Bytes", "Byte")
+	dc.mPercentUsed = newDiskFloat64ObservableGauge(meter, metrics.DiskPercentUsedID,
 		diskConfig.MetricsConfigs[string(metrics.DiskPercentUsedID)].DisplayName,
-		"Disk usage in percentage of total space",
-		"%",
-		metrics.LastValue,
-		[]string{deviceNameLabel})
-	if err != nil {
-		klog.Fatalf("Error initializing metric for %q: %v", metrics.DiskPercentUsedID, err)
+		"Disk usage in percentage of total space", "%")
+
+	instruments := []metric.Observable{}
+	if dc.mIOTime != nil {
+		instruments = append(instruments, dc.mIOTime)
+	}
+	if dc.mWeightedIO != nil {
+		instruments = append(instruments, dc.mWeightedIO)
+	}
+	if dc.mAvgQueueLen != nil {
+		instruments = append(instruments, dc.mAvgQueueLen)
+	}
+	if dc.mOpsCount != nil {
+		instruments = append(instruments, dc.mOpsCount)
+	}
+	if dc.mMergedOpsCount != nil {
+		instruments = append(instruments, dc.mMergedOpsCount)
+	}
+	if dc.mOpsBytes != nil {
+		instruments = append(instruments, dc.mOpsBytes)
+	}
+	if dc.mOpsTime != nil {
+		instruments = append(instruments, dc.mOpsTime)
+	}
+	if dc.mBytesUsed != nil {
+		instruments = append(instruments, dc.mBytesUsed)
+	}
+	if dc.mPercentUsed != nil {
+		instruments = append(instruments, dc.mPercentUsed)
+	}
+	if len(instruments) > 0 {
+		var err error
+		dc.registration, err = meter.RegisterCallback(dc.observeMetrics, instruments...)
+		if err != nil {
+			klog.Fatalf("Error registering disk metric callback: %v", err)
+		}
 	}
 
-	dc.lastIOTime = make(map[string]uint64)
-	dc.lastWeightedIO = make(map[string]uint64)
-	dc.lastReadCount = make(map[string]uint64)
-	dc.lastWriteCount = make(map[string]uint64)
-	dc.lastMergedReadCount = make(map[string]uint64)
-	dc.lastMergedWriteCount = make(map[string]uint64)
-	dc.lastReadBytes = make(map[string]uint64)
-	dc.lastWriteBytes = make(map[string]uint64)
-	dc.lastReadTime = make(map[string]uint64)
-	dc.lastWriteTime = make(map[string]uint64)
+	return dc
+}
 
-	return &dc
+func diskMetricName(metricID metrics.MetricID, displayName string) string {
+	if displayName == "" {
+		return ""
+	}
+	name := metrics.NormalizeMetricName(displayName)
+	if err := metrics.MetricMap.AddNormalizedMapping(metricID, name, displayName); err != nil {
+		klog.Fatalf("Error registering metric name %q: %v", displayName, err)
+		return ""
+	}
+	return name
+}
+
+func newDiskInt64ObservableCounter(meter metric.Meter, metricID metrics.MetricID, displayName, description, unit string) metric.Int64ObservableCounter {
+	name := diskMetricName(metricID, displayName)
+	if name == "" {
+		return nil
+	}
+	instrument, err := meter.Int64ObservableCounter(name, metric.WithDescription(description), metric.WithUnit(unit))
+	if err != nil {
+		klog.Fatalf("Error initializing metric for %q: %v", metricID, err)
+		return nil
+	}
+	return instrument
+}
+
+func newDiskInt64ObservableGauge(meter metric.Meter, metricID metrics.MetricID, displayName, description, unit string) metric.Int64ObservableGauge {
+	name := diskMetricName(metricID, displayName)
+	if name == "" {
+		return nil
+	}
+	instrument, err := meter.Int64ObservableGauge(name, metric.WithDescription(description), metric.WithUnit(unit))
+	if err != nil {
+		klog.Fatalf("Error initializing metric for %q: %v", metricID, err)
+		return nil
+	}
+	return instrument
+}
+
+func newDiskFloat64ObservableGauge(meter metric.Meter, metricID metrics.MetricID, displayName, description, unit string) metric.Float64ObservableGauge {
+	name := diskMetricName(metricID, displayName)
+	if name == "" {
+		return nil
+	}
+	instrument, err := meter.Float64ObservableGauge(name, metric.WithDescription(description), metric.WithUnit(unit))
+	if err != nil {
+		klog.Fatalf("Error initializing metric for %q: %v", metricID, err)
+		return nil
+	}
+	return instrument
+}
+
+func counterDelta(current, previous uint64) uint64 {
+	if current >= previous {
+		return current - previous
+	}
+	return current
 }
 
 func (dc *diskCollector) recordIOCounters(ioCountersStats map[string]disk.IOCountersStat, sampleTime time.Time) {
-	for deviceName, ioCountersStat := range ioCountersStats {
-		// Attach label {"device_name": deviceName} to the following metrics.
-		tags := map[string]string{deviceNameLabel: deviceName}
+	if dc.mIOTime == nil && dc.mWeightedIO == nil && dc.mAvgQueueLen == nil &&
+		dc.mOpsCount == nil && dc.mMergedOpsCount == nil && dc.mOpsBytes == nil && dc.mOpsTime == nil {
+		return
+	}
 
-		// Calculate average IO queue length since last measurement.
-		lastIOTime, historyExist := dc.lastIOTime[deviceName]
-		lastWeightedIO := dc.lastWeightedIO[deviceName]
-		dc.lastIOTime[deviceName] = ioCountersStat.IoTime
-		dc.lastWeightedIO[deviceName] = ioCountersStat.WeightedIO
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
 
-		if dc.mIOTime != nil {
-			if err := dc.mIOTime.Record(tags, int64(ioCountersStat.IoTime-lastIOTime)); err != nil {
-				klog.Errorf("Failed to record IO time for %s: %v", deviceName, err)
+	elapsedMs := sampleTime.Sub(dc.lastSampleTime).Seconds() * 1000
+	next := make(map[string]diskIOStats, len(ioCountersStats))
+	for deviceName, current := range ioCountersStats {
+		stats := diskIOStats{last: current}
+		previous, exists := dc.ioMetrics[deviceName]
+		if !exists {
+			stats.ioTime = current.IoTime
+			stats.weightedIO = current.WeightedIO
+			stats.readCount = current.ReadCount
+			stats.writeCount = current.WriteCount
+			stats.mergedReadCount = current.MergedReadCount
+			stats.mergedWriteCount = current.MergedWriteCount
+			stats.readBytes = current.ReadBytes
+			stats.writeBytes = current.WriteBytes
+			stats.readTime = current.ReadTime
+			stats.writeTime = current.WriteTime
+		} else {
+			stats.ioTime = previous.ioTime + counterDelta(current.IoTime, previous.last.IoTime)
+			stats.weightedIO = previous.weightedIO + counterDelta(current.WeightedIO, previous.last.WeightedIO)
+			stats.readCount = previous.readCount + counterDelta(current.ReadCount, previous.last.ReadCount)
+			stats.writeCount = previous.writeCount + counterDelta(current.WriteCount, previous.last.WriteCount)
+			stats.mergedReadCount = previous.mergedReadCount + counterDelta(current.MergedReadCount, previous.last.MergedReadCount)
+			stats.mergedWriteCount = previous.mergedWriteCount + counterDelta(current.MergedWriteCount, previous.last.MergedWriteCount)
+			stats.readBytes = previous.readBytes + counterDelta(current.ReadBytes, previous.last.ReadBytes)
+			stats.writeBytes = previous.writeBytes + counterDelta(current.WriteBytes, previous.last.WriteBytes)
+			stats.readTime = previous.readTime + counterDelta(current.ReadTime, previous.last.ReadTime)
+			stats.writeTime = previous.writeTime + counterDelta(current.WriteTime, previous.last.WriteTime)
+			if elapsedMs > 0 {
+				stats.avgQueueLen = float64(counterDelta(current.WeightedIO, previous.last.WeightedIO)) / elapsedMs
 			}
+			stats.hasHistory = true
+		}
+		next[deviceName] = stats
+	}
+
+	// Replacing this snapshot drops both per-device counter history and metric
+	// series for devices that disappeared since the last successful scrape.
+	dc.ioMetrics = next
+	dc.lastSampleTime = sampleTime
+}
+
+func (dc *diskCollector) observeMetrics(_ context.Context, observer metric.Observer) error {
+	dc.mu.RLock()
+	defer dc.mu.RUnlock()
+
+	for deviceName, stats := range dc.ioMetrics {
+		deviceAttrs := metric.WithAttributes(attribute.String(deviceNameLabel, deviceName))
+		if dc.mIOTime != nil {
+			observer.ObserveInt64(dc.mIOTime, int64(stats.ioTime), deviceAttrs)
 		}
 		if dc.mWeightedIO != nil {
-			if err := dc.mWeightedIO.Record(tags, int64(ioCountersStat.WeightedIO-lastWeightedIO)); err != nil {
-				klog.Errorf("Failed to record weighted IO for %s: %v", deviceName, err)
-			}
+			observer.ObserveInt64(dc.mWeightedIO, int64(stats.weightedIO), deviceAttrs)
 		}
-		if historyExist {
-			avgQueueLen := float64(0.0)
-			if lastWeightedIO != ioCountersStat.WeightedIO {
-				diffSampleTimeMs := sampleTime.Sub(dc.lastSampleTime).Seconds() * 1000
-				avgQueueLen = float64(ioCountersStat.WeightedIO-lastWeightedIO) / diffSampleTimeMs
-			}
-			if dc.mAvgQueueLen != nil {
-				if err := dc.mAvgQueueLen.Record(tags, avgQueueLen); err != nil {
-					klog.Errorf("Failed to record average queue length for %s: %v", deviceName, err)
-				}
-			}
+		if dc.mAvgQueueLen != nil && stats.hasHistory {
+			observer.ObserveFloat64(dc.mAvgQueueLen, stats.avgQueueLen, deviceAttrs)
 		}
-
-		// Attach label {"device_name": deviceName, "direction": "read"} to the following metrics.
-		tags = map[string]string{deviceNameLabel: deviceName, directionLabel: "read"}
 
 		if dc.mOpsCount != nil {
-			if err := dc.mOpsCount.Record(tags, int64(ioCountersStat.ReadCount-dc.lastReadCount[deviceName])); err != nil {
-				klog.Errorf("Failed to record read ops count for %s: %v", deviceName, err)
-			}
-			dc.lastReadCount[deviceName] = ioCountersStat.ReadCount
+			observer.ObserveInt64(dc.mOpsCount, int64(stats.readCount), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "read")))
+			observer.ObserveInt64(dc.mOpsCount, int64(stats.writeCount), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "write")))
 		}
 		if dc.mMergedOpsCount != nil {
-			if err := dc.mMergedOpsCount.Record(tags, int64(ioCountersStat.MergedReadCount-dc.lastMergedReadCount[deviceName])); err != nil {
-				klog.Errorf("Failed to record merged read ops count for %s: %v", deviceName, err)
-			}
-			dc.lastMergedReadCount[deviceName] = ioCountersStat.MergedReadCount
+			observer.ObserveInt64(dc.mMergedOpsCount, int64(stats.mergedReadCount), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "read")))
+			observer.ObserveInt64(dc.mMergedOpsCount, int64(stats.mergedWriteCount), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "write")))
 		}
 		if dc.mOpsBytes != nil {
-			if err := dc.mOpsBytes.Record(tags, int64(ioCountersStat.ReadBytes-dc.lastReadBytes[deviceName])); err != nil {
-				klog.Errorf("Failed to record read ops bytes for %s: %v", deviceName, err)
-			}
-			dc.lastReadBytes[deviceName] = ioCountersStat.ReadBytes
+			observer.ObserveInt64(dc.mOpsBytes, int64(stats.readBytes), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "read")))
+			observer.ObserveInt64(dc.mOpsBytes, int64(stats.writeBytes), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "write")))
 		}
 		if dc.mOpsTime != nil {
-			if err := dc.mOpsTime.Record(tags, int64(ioCountersStat.ReadTime-dc.lastReadTime[deviceName])); err != nil {
-				klog.Errorf("Failed to record read ops time for %s: %v", deviceName, err)
-			}
-			dc.lastReadTime[deviceName] = ioCountersStat.ReadTime
-		}
-
-		// Attach label {"device_name": deviceName, "direction": "write"} to the following metrics.
-		tags = map[string]string{deviceNameLabel: deviceName, directionLabel: "write"}
-
-		if dc.mOpsCount != nil {
-			if err := dc.mOpsCount.Record(tags, int64(ioCountersStat.WriteCount-dc.lastWriteCount[deviceName])); err != nil {
-				klog.Errorf("Failed to record write ops count for %s: %v", deviceName, err)
-			}
-			dc.lastWriteCount[deviceName] = ioCountersStat.WriteCount
-		}
-		if dc.mMergedOpsCount != nil {
-			if err := dc.mMergedOpsCount.Record(tags, int64(ioCountersStat.MergedWriteCount-dc.lastMergedWriteCount[deviceName])); err != nil {
-				klog.Errorf("Failed to record merged write ops count for %s: %v", deviceName, err)
-			}
-			dc.lastMergedWriteCount[deviceName] = ioCountersStat.MergedWriteCount
-		}
-		if dc.mOpsBytes != nil {
-			if err := dc.mOpsBytes.Record(tags, int64(ioCountersStat.WriteBytes-dc.lastWriteBytes[deviceName])); err != nil {
-				klog.Errorf("Failed to record write ops bytes for %s: %v", deviceName, err)
-			}
-			dc.lastWriteBytes[deviceName] = ioCountersStat.WriteBytes
-		}
-		if dc.mOpsTime != nil {
-			if err := dc.mOpsTime.Record(tags, int64(ioCountersStat.WriteTime-dc.lastWriteTime[deviceName])); err != nil {
-				klog.Errorf("Failed to record write ops time for %s: %v", deviceName, err)
-			}
-			dc.lastWriteTime[deviceName] = ioCountersStat.WriteTime
+			observer.ObserveInt64(dc.mOpsTime, int64(stats.readTime), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "read")))
+			observer.ObserveInt64(dc.mOpsTime, int64(stats.writeTime), metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName), attribute.String(directionLabel, "write")))
 		}
 	}
+
+	for deviceName, stats := range dc.usageMetrics {
+		if dc.mBytesUsed != nil {
+			observer.ObserveInt64(dc.mBytesUsed, stats.free, metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName),
+				attribute.String(fsTypeLabel, stats.fsType),
+				attribute.String(mountOptionLabel, stats.mountOptions),
+				attribute.String(stateLabel, "free")))
+			observer.ObserveInt64(dc.mBytesUsed, stats.used, metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName),
+				attribute.String(fsTypeLabel, stats.fsType),
+				attribute.String(mountOptionLabel, stats.mountOptions),
+				attribute.String(stateLabel, "used")))
+		}
+		if dc.mPercentUsed != nil {
+			observer.ObserveFloat64(dc.mPercentUsed, stats.usedPercent, metric.WithAttributes(
+				attribute.String(deviceNameLabel, deviceName)))
+		}
+	}
+
+	return nil
 }
 
 func (dc *diskCollector) collect() {
@@ -296,7 +352,6 @@ func (dc *diskCollector) collect() {
 		return
 	}
 	sampleTime := time.Now()
-	defer func() { dc.lastSampleTime = sampleTime }()
 
 	// Record metrics regarding disk IO.
 	dc.recordIOCounters(ioCountersStats, sampleTime)
@@ -310,43 +365,44 @@ func (dc *diskCollector) recordDiskUsage(partitions []disk.PartitionStat) {
 		return
 	}
 
-	// to make sure that the rows are not duplicated
-	// we display only the only one row even if there are
-	// multiple rows for the same disk.
+	dc.mu.RLock()
+	previous := make(map[string]diskUsageStats, len(dc.usageMetrics))
+	for deviceName, stats := range dc.usageMetrics {
+		previous[deviceName] = stats
+	}
+	dc.mu.RUnlock()
+
+	// Keep one row per device even when it has multiple mount points.
 	seen := make(map[string]bool)
+	next := make(map[string]diskUsageStats, len(partitions))
 	for _, partition := range partitions {
 		if seen[partition.Device] {
 			continue
 		}
 		seen[partition.Device] = true
+
+		deviceName := strings.TrimPrefix(partition.Device, "/dev/")
 		usageStat, err := disk.Usage(partition.Mountpoint)
 		if err != nil {
 			klog.Errorf("Failed to retrieve disk usage for %q: %v", partition.Mountpoint, err)
+			if previousStats, ok := previous[deviceName]; ok {
+				next[deviceName] = previousStats
+			}
 			continue
 		}
-		deviceName := strings.TrimPrefix(partition.Device, "/dev/")
-		if dc.mBytesUsed != nil {
-			fstype := partition.Fstype
-			opttypes := strings.Join(partition.Opts, ",")
-			if err := dc.mBytesUsed.Record(map[string]string{deviceNameLabel: deviceName, fsTypeLabel: fstype, mountOptionLabel: opttypes, stateLabel: "free"}, int64(usageStat.Free)); err != nil {
-				klog.Errorf("Failed to record free bytes for %s: %v", deviceName, err)
-			}
-			if err := dc.mBytesUsed.Record(map[string]string{deviceNameLabel: deviceName, fsTypeLabel: fstype, mountOptionLabel: opttypes, stateLabel: "used"}, int64(usageStat.Used)); err != nil {
-				klog.Errorf("Failed to record used bytes for %s: %v", deviceName, err)
-			}
-		}
-		if dc.mPercentUsed != nil {
-			// disk_percent_used is keyed only by device_name, matching the
-			// label schema NPD has exported since the metric was introduced
-			// (the OpenCensus view aggregated by device_name and dropped the
-			// other tags). This also keeps writes compatible with the
-			// Google-owned compute.googleapis.com/guest/disk/percent_used
-			// descriptor.
-			if err := dc.mPercentUsed.Record(map[string]string{deviceNameLabel: deviceName}, float64(usageStat.UsedPercent)); err != nil {
-				klog.Errorf("Failed to record used percent for %s: %v", deviceName, err)
-			}
+
+		next[deviceName] = diskUsageStats{
+			fsType:       partition.Fstype,
+			mountOptions: strings.Join(partition.Opts, ","),
+			free:         int64(usageStat.Free),
+			used:         int64(usageStat.Used),
+			usedPercent:  usageStat.UsedPercent,
 		}
 	}
+
+	dc.mu.Lock()
+	dc.usageMetrics = next
+	dc.mu.Unlock()
 }
 
 // listRootBlockDevices lists all block devices that's not a slave or holder.
