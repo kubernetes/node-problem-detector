@@ -18,10 +18,12 @@ package filelog
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	testclock "k8s.io/utils/clock/testing"
 
 	"k8s.io/node-problem-detector/pkg/systemlogmonitor/logwatchers/types"
@@ -177,6 +179,42 @@ Jan  2 03:04:05 kernel: [2.000000] 3
 		case log := <-logCh:
 			t.Errorf("unexpected extra log: %+v", *log)
 		case <-timeout:
+		}
+	}
+}
+
+// Unlike TestWatch, keep the start time that the watcher computes from host uptime.
+func TestWatchLookback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.log")
+	now := time.Now().UTC()
+	w := NewSyslogWatcherOrDie(types.WatcherConfig{
+		Plugin: "filelog",
+		PluginConfig: map[string]string{
+			"timestamp":       "^[^ ]+",
+			"timestampFormat": time.RFC3339Nano,
+			"message":         " (.*)",
+		},
+		LogPath:  path,
+		Lookback: "5m",
+	})
+
+	// A line timestamped after startup makes a skipped "recent" line
+	// fail the comparison immediately instead of timing out.
+	lines := now.Add(-10*time.Minute).Format(time.RFC3339Nano) + " old\n" +
+		now.Add(-time.Second).Format(time.RFC3339Nano) + " recent\n" +
+		time.Now().UTC().Format(time.RFC3339Nano) + " current\n"
+	require.NoError(t, os.WriteFile(path, []byte(lines), 0o600))
+	logs, err := w.Watch()
+	require.NoError(t, err)
+	defer w.Stop()
+
+	for _, want := range []string{"recent", "current"} {
+		select {
+		case got := <-logs:
+			require.NotNil(t, got)
+			require.Equal(t, want, got.Message)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %q", want)
 		}
 	}
 }

@@ -28,7 +28,7 @@ func GetUptimeDuration() (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	return time.Duration(ut), nil
+	return time.Duration(ut) * time.Second, nil
 }
 
 // GetOSVersion retrieves the version of the current operating system.
