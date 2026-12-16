@@ -18,6 +18,7 @@ package custompluginmonitor
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"time"
 
@@ -159,13 +160,22 @@ func (c *customPluginMonitor) generateStatus(result cpmtypes.Result) *types.Stat
 	var activeProblemEvents []types.Event
 	var inactiveProblemEvents []types.Event
 	if result.Rule.Type == types.Temp {
-		// For temporary error only generate event when exit status is above warning
+		// An inconclusive check must not report the configured problem as detected.
 		if result.ExitStatus >= cpmtypes.NonOK {
+			reason := result.Rule.Reason
+			message := result.Message
+			if result.ExitStatus != cpmtypes.NonOK {
+				reason = "PluginUnknown"
+				if result.ExitStatus == cpmtypes.Timeout {
+					reason = "PluginTimeout"
+				}
+				message = fmt.Sprintf("Plugin %q (reason %q): %s", result.Rule.Path, result.Rule.Reason, message)
+			}
 			activeProblemEvents = append(activeProblemEvents, types.Event{
 				Severity:  types.Warn,
 				Timestamp: timestamp,
-				Reason:    result.Rule.Reason,
-				Message:   result.Message,
+				Reason:    reason,
+				Message:   message,
 			})
 		}
 	} else {

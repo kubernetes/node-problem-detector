@@ -337,6 +337,11 @@ func (p *Plugin) run(rule cpmtypes.CustomRule) (exitStatus cpmtypes.Status, outp
 		output = output[:*p.config.PluginGlobalConfig.MaxOutputLength]
 	}
 
+	if cmdKilled {
+		logPluginStderr(rule, string(stderr), 0)
+		return cpmtypes.Timeout, output
+	}
+
 	exitCode := cmd.ProcessState.Sys().(syscall.WaitStatus).ExitStatus()
 	switch exitCode {
 	case 0:

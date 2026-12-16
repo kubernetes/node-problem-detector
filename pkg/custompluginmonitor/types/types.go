@@ -28,6 +28,8 @@ const (
 	OK      Status = 0
 	NonOK   Status = 1
 	Unknown Status = 2
+	// Timeout is a runner outcome, not a plugin exit code.
+	Timeout Status = 3
 )
 
 // Result is the custom plugin check result returned by plugin.
