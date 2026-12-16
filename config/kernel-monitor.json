@@ -40,6 +40,11 @@
     },
     {
       "type": "temporary",
+      "reason": "ArpCacheOverflow",
+      "pattern": "neighbour: arp_cache: neighbor table overflow!"
+    },
+    {
+      "type": "temporary",
       "reason": "KernelOops",
       "pattern": "BUG: unable to handle kernel NULL pointer dereference at .*"
     },
