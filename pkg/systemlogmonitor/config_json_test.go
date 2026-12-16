@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/node-problem-detector/pkg/types"
 )
 
 // canonicalJSON reformats src into the canonical format for shipped configs: 2-space indent and a
@@ -85,6 +87,38 @@ func TestShippedConfigs(t *testing.T) {
 				"%q is not in the canonical format (2-space indent, trailing newline); "+
 					"run `make fmt-configs` to rewrite it",
 				config)
+		})
+	}
+}
+
+func TestKernelMonitorArpCacheOverflowRule(t *testing.T) {
+	const sampleLog = "neighbour: arp_cache: neighbor table overflow!"
+	for _, filename := range []string{"kernel-monitor.json", "kernel-monitor-filelog.json"} {
+		t.Run(filename, func(t *testing.T) {
+			path := filepath.Join("..", "..", "config", filename)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("failed to read %q: %v", path, err)
+			}
+			var cfg MonitorConfig
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatalf("failed to unmarshal %q into MonitorConfig: %v", path, err)
+			}
+			var matched bool
+			for _, rule := range cfg.Rules {
+				if rule.Reason != "ArpCacheOverflow" {
+					continue
+				}
+				assert.Equal(t, types.Temp, rule.Type, "ArpCacheOverflow rule must be temporary")
+				re, err := regexp.Compile(rule.Pattern)
+				if err != nil {
+					t.Fatalf("invalid regex %q: %v", rule.Pattern, err)
+				}
+				assert.True(t, re.MatchString(sampleLog), "pattern %q should match %q", rule.Pattern, sampleLog)
+				assert.False(t, re.MatchString("unrelated kernel message"), "pattern %q should not match unrelated log", rule.Pattern)
+				matched = true
+			}
+			assert.True(t, matched, "expected ArpCacheOverflow rule in %s", filename)
 		})
 	}
 }
