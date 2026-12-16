@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -109,8 +110,8 @@ func (c *nodeProblemClient) SetConditions(ctx context.Context, newConditions []v
 		return err
 	}
 	return retry.OnError(retry.DefaultRetry,
-		func(error) bool {
-			return true
+		func(err error) bool {
+			return !apierrors.IsNotFound(err)
 		},
 		func() error {
 			node, err := c.client.Nodes().PatchStatus(ctx, c.nodeName, patch)
