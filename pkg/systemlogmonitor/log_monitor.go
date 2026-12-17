@@ -185,7 +185,7 @@ func (l *logMonitor) generateStatus(logs []*systemlogtypes.Log, rule systemlogty
 		for i := range l.conditions {
 			condition := &l.conditions[i]
 			if condition.Type == rule.Condition {
-				if condition.Status != types.True || condition.Reason != rule.Reason {
+				if condition.Status == types.False || condition.Reason != rule.Reason {
 					// Published statuses share the slice. Clone it before making changes.
 					l.conditions = slices.Clone(l.conditions)
 					condition = &l.conditions[i]
