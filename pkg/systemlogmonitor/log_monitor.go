@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -184,10 +185,12 @@ func (l *logMonitor) generateStatus(logs []*systemlogtypes.Log, rule systemlogty
 		for i := range l.conditions {
 			condition := &l.conditions[i]
 			if condition.Type == rule.Condition {
-				// Update transition timestamp and message when the condition
-				// changes. Condition is considered to be changed only when
-				// status or reason changes.
-				if condition.Status == types.False || condition.Reason != rule.Reason {
+				if condition.Status != types.True || condition.Reason != rule.Reason {
+					// Published statuses share the slice. Clone it before making changes.
+					l.conditions = slices.Clone(l.conditions)
+					condition = &l.conditions[i]
+					condition.Status = types.True
+					condition.Reason = rule.Reason
 					condition.Transition = timestamp
 					condition.Message = message
 					events = append(events, util.GenerateConditionChangeEvent(
@@ -198,8 +201,6 @@ func (l *logMonitor) generateStatus(logs []*systemlogtypes.Log, rule systemlogty
 						timestamp,
 					))
 				}
-				condition.Status = types.True
-				condition.Reason = rule.Reason
 				changedConditions = append(changedConditions, condition)
 				break
 			}
