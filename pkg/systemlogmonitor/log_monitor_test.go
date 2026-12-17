@@ -17,14 +17,17 @@ limitations under the License.
 package systemlogmonitor
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"k8s.io/node-problem-detector/pkg/problemdaemon"
 	"k8s.io/node-problem-detector/pkg/problemmetrics"
+	watchertesting "k8s.io/node-problem-detector/pkg/systemlogmonitor/logwatchers/testing"
 	systemlogtypes "k8s.io/node-problem-detector/pkg/systemlogmonitor/types"
 	"k8s.io/node-problem-detector/pkg/types"
 	"k8s.io/node-problem-detector/pkg/util"
@@ -41,6 +44,46 @@ func TestRegistration(t *testing.T) {
 	assert.NotPanics(t,
 		func() { problemdaemon.GetProblemDaemonHandlerOrDie("system-log-monitor") },
 		"System log monitor failed to register itself as a problem daemon.")
+}
+
+func TestLogMonitorPreservesSentStatuses(t *testing.T) {
+	original := problemmetrics.GlobalProblemMetricsManager
+	problemmetrics.GlobalProblemMetricsManager, _, _ = problemmetrics.NewProblemMetricsManagerStub()
+	t.Cleanup(func() { problemmetrics.GlobalProblemMetricsManager = original })
+
+	configPath := filepath.Join("..", "..", "config", "kernel-monitor-filelog.json")
+	l := NewLogMonitorOrDie(configPath).(*logMonitor)
+	watcher := watchertesting.NewFakeLogWatcher(0)
+	l.watcher = watcher
+	statuses, err := l.Start()
+	require.NoError(t, err)
+
+	// This line matches TaskHung first, then DockerHung. Only DockerHung sets KernelDeadlock.
+	// The unbuffered watcher makes sure the monitor receives the line before Stop.
+	watcher.InjectLog(&systemlogtypes.Log{
+		Timestamp: time.Unix(1000, 0),
+		Message:   "task docker:1234 blocked for more than 120 seconds.",
+	})
+	l.Stop()
+
+	// Read all three statuses after both rules have run.
+	require.Len(t, statuses, 3)
+	initial := <-statuses
+	assert.Empty(t, initial.Events)
+	require.Len(t, initial.Conditions, 1)
+	assert.Equal(t, "KernelDeadlock", initial.Conditions[0].Type)
+	assert.Equal(t, types.False, initial.Conditions[0].Status)
+
+	taskHung := <-statuses
+	require.Len(t, taskHung.Events, 1)
+	assert.Equal(t, "TaskHung", taskHung.Events[0].Reason)
+	assert.Equal(t, initial.Conditions, taskHung.Conditions)
+
+	dockerHung := <-statuses
+	require.Len(t, dockerHung.Events, 1)
+	assert.Equal(t, "DockerHung", dockerHung.Events[0].Reason)
+	require.Len(t, dockerHung.Conditions, 1)
+	assert.Equal(t, types.True, dockerHung.Conditions[0].Status)
 }
 
 func TestGenerateStatusForConditions(t *testing.T) {
