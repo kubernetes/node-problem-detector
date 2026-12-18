@@ -34,8 +34,9 @@ func (mc *memoryCollector) collect() {
 	}
 
 	if mc.mBytesUsed != nil {
-		mc.mBytesUsed.Record(map[string]string{stateLabel: "free"}, int64(meminfo.Available)*1024)
-		mc.mBytesUsed.Record(map[string]string{stateLabel: "used"}, int64(meminfo.Used)*1024)
+		// gopsutil reports Windows memory in bytes (unlike procfs, which is in kB).
+		mc.mBytesUsed.Record(map[string]string{stateLabel: "free"}, int64(meminfo.Available))
+		mc.mBytesUsed.Record(map[string]string{stateLabel: "used"}, int64(meminfo.Used))
 	}
 
 	if mc.mPercentUsed != nil {
