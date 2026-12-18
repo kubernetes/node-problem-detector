@@ -17,6 +17,9 @@ limitations under the License.
 package filelog
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,6 +28,68 @@ import (
 
 	logtypes "k8s.io/node-problem-detector/pkg/systemlogmonitor/types"
 )
+
+// TestTranslateShippedConfigsUTCTimestamps checks that the timestamps in the
+// shipped filelog configs are parsed as UTC when the log line carries a "Z"
+// designator, regardless of the node's local time zone. Regression test for
+// https://github.com/kubernetes/node-problem-detector/issues/1419.
+func TestTranslateShippedConfigsUTCTimestamps(t *testing.T) {
+	savedLocal := time.Local
+	t.Cleanup(func() { time.Local = savedLocal })
+	// A non-UTC local zone exposes layouts that silently fall back to local
+	// time (a literal "Z" instead of the "Z07:00" zone designator).
+	time.Local = time.FixedZone("UTC+9", 9*60*60)
+
+	pluginConfig := func(file string) map[string]string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "config", file))
+		require.NoError(t, err)
+		var cfg struct {
+			PluginConfig map[string]string `json:"pluginConfig"`
+		}
+		require.NoError(t, json.Unmarshal(data, &cfg))
+		return cfg.PluginConfig
+	}
+
+	for _, tc := range []struct {
+		name  string
+		file  string
+		input string
+		want  time.Time
+	}{
+		{
+			name:  "windows containerd UTC",
+			file:  "windows-containerd-monitor-filelog.json",
+			input: `time="2026-12-16T22:02:44.9235589Z" level=error msg="failed to pull and unpack image"`,
+			want:  time.Date(2026, 12, 16, 22, 2, 44, 923558900, time.UTC),
+		},
+		{
+			name:  "docker UTC",
+			file:  "docker-monitor-filelog.json",
+			input: `time="2026-12-16T22:02:44.9235589Z" level=error msg="failed to pull and unpack image"`,
+			want:  time.Date(2026, 12, 16, 22, 2, 44, 923558900, time.UTC),
+		},
+		{
+			name:  "windows containerd numeric offset",
+			file:  "windows-containerd-monitor-filelog.json",
+			input: `time="2026-12-16T22:02:44.9235589+01:00" level=error msg="failed to pull and unpack image"`,
+			want:  time.Date(2026, 12, 16, 21, 2, 44, 923558900, time.UTC),
+		},
+		{
+			name:  "docker numeric offset",
+			file:  "docker-monitor-filelog.json",
+			input: `time="2026-12-16T22:02:44.9235589-08:00" level=error msg="failed to pull and unpack image"`,
+			want:  time.Date(2026, 12, 17, 6, 2, 44, 923558900, time.UTC),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trans := newTranslatorOrDie(pluginConfig(tc.file))
+			log, err := trans.translate(tc.input)
+			require.NoError(t, err)
+			assert.True(t, log.Timestamp.Equal(tc.want), "got %s, want %s", log.Timestamp.Format(time.RFC3339Nano), tc.want.Format(time.RFC3339Nano))
+		})
+	}
+}
 
 func TestTranslate(t *testing.T) {
 	year := time.Now().Year()
