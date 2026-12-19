@@ -29,17 +29,20 @@ import (
 	logtypes "k8s.io/node-problem-detector/pkg/systemlogmonitor/types"
 )
 
+// TestMain pins time.Local to a non-UTC zone so the shipped-config timestamp
+// tests exercise layouts that mishandle UTC "Z" timestamps on UTC CI hosts.
+// It is set once, before any test or background goroutine starts; mutating
+// time.Local from a test races with goroutines left over from earlier tests.
+func TestMain(m *testing.M) {
+	time.Local = time.FixedZone("UTC+9", 9*60*60)
+	os.Exit(m.Run())
+}
+
 // TestTranslateShippedConfigsUTCTimestamps checks that the timestamps in the
 // shipped filelog configs are parsed as UTC when the log line carries a "Z"
 // designator, regardless of the node's local time zone. Regression test for
 // https://github.com/kubernetes/node-problem-detector/issues/1419.
 func TestTranslateShippedConfigsUTCTimestamps(t *testing.T) {
-	savedLocal := time.Local
-	t.Cleanup(func() { time.Local = savedLocal })
-	// A non-UTC local zone exposes layouts that silently fall back to local
-	// time (a literal "Z" instead of the "Z07:00" zone designator).
-	time.Local = time.FixedZone("UTC+9", 9*60*60)
-
 	pluginConfig := func(file string) map[string]string {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "config", file))
