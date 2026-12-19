@@ -17,11 +17,15 @@ limitations under the License.
 package types
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/klog/v2"
 
 	"k8s.io/node-problem-detector/pkg/types"
 )
@@ -504,5 +508,54 @@ func TestCustomPluginConfigValidate(t *testing.T) {
 		if err != nil && utMeta.ErrorIncludesRule && !strings.Contains(err.Error(), fmt.Sprintf("%+v", utMeta.Conf.Rules[0])) {
 			t.Errorf("Error in validating %q does not include rule %+v: %v", desp, utMeta.Conf.Rules[0], err)
 		}
+	}
+}
+
+func TestApplyConfigurationLimitsMaxOutputLength(t *testing.T) {
+	var logs bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logs)
+	t.Cleanup(func() {
+		klog.SetOutput(io.Discard)
+		klog.LogToStderr(true)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		configured int
+		want       int
+		wantLog    string
+	}{
+		{name: "below the limit", configured: 8192, want: 8192},
+		{name: "at the limit", configured: 32768, want: 32768},
+		{
+			name:       "above the limit",
+			configured: 32769,
+			want:       32768,
+			wantLog:    `max_output_length 32769 for custom plugin monitor "test-monitor" exceeds the limit, using 32768`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			configured := tc.configured
+			conf := CustomPluginConfig{
+				Source:             "test-monitor",
+				PluginGlobalConfig: pluginGlobalConfig{MaxOutputLength: &configured},
+			}
+			if err := conf.ApplyConfiguration(); err != nil {
+				t.Fatalf("Failed to apply configuration: %v", err)
+			}
+			klog.Flush()
+
+			if got := *conf.PluginGlobalConfig.MaxOutputLength; got != tc.want {
+				t.Errorf("max_output_length: got %d, want %d", got, tc.want)
+			}
+			if configured != tc.configured {
+				t.Errorf("caller's value changed from %d to %d", tc.configured, configured)
+			}
+			if got := logs.String(); (tc.wantLog == "") != (got == "") || !strings.Contains(got, tc.wantLog) {
+				t.Errorf("log: got %q, want %q", got, tc.wantLog)
+			}
+		})
 	}
 }

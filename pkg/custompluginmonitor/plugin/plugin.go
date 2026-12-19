@@ -34,9 +34,14 @@ import (
 	"k8s.io/node-problem-detector/pkg/util/tomb"
 )
 
-// maxCustomPluginBufferBytes is the max bytes that a custom plugin is allowed to
-// send to stdout/stderr. Any bytes exceeding this value will be truncated.
-const maxCustomPluginBufferBytes = 1024 * 4
+// minCustomPluginStdoutBytes is the least stdout that NPD reads from a custom
+// plugin. run() trims whitespace before it cuts the output to max_output_length,
+// so a small max_output_length must not shrink the read.
+const minCustomPluginStdoutBytes = 1024 * 4
+
+// maxCustomPluginStderrBytes is the most stderr that NPD reads from a custom
+// plugin. NPD only logs stderr, so max_output_length does not apply to it.
+const maxCustomPluginStderrBytes = 1024 * 4
 
 type Plugin struct {
 	config     cpmtypes.CustomPluginConfig
@@ -290,14 +295,16 @@ func (p *Plugin) run(rule cpmtypes.CustomRule) (exitStatus cpmtypes.Status, outp
 		stderrErr error
 	)
 
+	stdoutBytes := int64(max(minCustomPluginStdoutBytes, *p.config.PluginGlobalConfig.MaxOutputLength))
+
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		stdout, stdoutErr = readFromReader(stdoutPipe, maxCustomPluginBufferBytes)
+		stdout, stdoutErr = readFromReader(stdoutPipe, stdoutBytes)
 	}()
 	go func() {
 		defer wg.Done()
-		stderr, stderrErr = readFromReader(stderrPipe, maxCustomPluginBufferBytes)
+		stderr, stderrErr = readFromReader(stderrPipe, maxCustomPluginStderrBytes)
 	}()
 	// This will wait for the reads to complete. If the execution times out, the pipes
 	// will be closed and the wait group unblocks.
