@@ -81,6 +81,14 @@ func TestNewPluginRun(t *testing.T) {
 			ExitStatus: cpmtypes.OK,
 			Output:     "01234567890123456789012345678901234567890123456789012345678901234567890123456789",
 		},
+		"more than 80 leading spaces with non-ok exit status": {
+			Rule: cpmtypes.CustomRule{
+				Path:    "./test-data/leading-whitespace-with-non-ok-exit-status." + ext,
+				Timeout: &ruleTimeout,
+			},
+			ExitStatus: cpmtypes.NonOK,
+			Output:     "DiskHung: /dev/sda1 unresponsive",
+		},
 		"non defined exit status": {
 			Rule: cpmtypes.CustomRule{
 				Path:    "./test-data/non-defined-exit-status." + ext,

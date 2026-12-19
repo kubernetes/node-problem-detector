@@ -21,6 +21,8 @@ import (
 	"os"
 	"time"
 
+	"k8s.io/klog/v2"
+
 	"k8s.io/node-problem-detector/pkg/types"
 )
 
@@ -37,6 +39,11 @@ var (
 
 	customPluginName = "custom"
 )
+
+// maxOutputLengthLimit is the largest supported max_output_length in bytes. Node
+// conditions have no message limit of their own, so this borrows the 32768 that
+// metav1.Condition allows.
+const maxOutputLengthLimit = 32 * 1024
 
 type pluginGlobalConfig struct {
 	// InvokeIntervalString is the interval string at which plugins will be invoked.
@@ -100,6 +107,11 @@ func (cpc *CustomPluginConfig) ApplyConfiguration() error {
 
 	if cpc.PluginGlobalConfig.MaxOutputLength == nil {
 		cpc.PluginGlobalConfig.MaxOutputLength = &defaultMaxOutputLength
+	}
+	if *cpc.PluginGlobalConfig.MaxOutputLength > maxOutputLengthLimit {
+		klog.Warningf("max_output_length %d for custom plugin monitor %q exceeds the limit, using %d", *cpc.PluginGlobalConfig.MaxOutputLength, cpc.Source, maxOutputLengthLimit)
+		limit := maxOutputLengthLimit
+		cpc.PluginGlobalConfig.MaxOutputLength = &limit
 	}
 	if cpc.PluginGlobalConfig.Concurrency == nil {
 		cpc.PluginGlobalConfig.Concurrency = &defaultConcurrency

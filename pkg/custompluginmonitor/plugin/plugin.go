@@ -34,17 +34,13 @@ import (
 	"k8s.io/node-problem-detector/pkg/util/tomb"
 )
 
-// maxCustomPluginStdoutCeilingBytes is a hard safety ceiling on how many bytes
-// of stdout NPD reads from a custom plugin, bounding memory use from a runaway
-// plugin. The per-plugin max_output_length is what actually governs the message
-// size; this ceiling only caps the (misconfigured) case where max_output_length
-// itself exceeds it. It must be >= the largest supported max_output_length so a
-// plugin's configured limit is never silently truncated by the read buffer.
-const maxCustomPluginStdoutCeilingBytes = 1024 * 1024
+// minCustomPluginStdoutBytes is the least stdout that NPD reads from a custom
+// plugin. run() trims whitespace before it cuts the output to max_output_length,
+// so a small max_output_length must not shrink the read.
+const minCustomPluginStdoutBytes = 1024 * 4
 
-// maxCustomPluginStderrBytes caps stderr. run() uses stderr only for diagnostic
-// logging (logPluginStderr) and never includes it in the returned output, so it
-// does not need to honor max_output_length and keeps a small fixed cap.
+// maxCustomPluginStderrBytes is the most stderr that NPD reads from a custom
+// plugin. NPD only logs stderr, so max_output_length does not apply to it.
 const maxCustomPluginStderrBytes = 1024 * 4
 
 type Plugin struct {
@@ -299,18 +295,12 @@ func (p *Plugin) run(rule cpmtypes.CustomRule) (exitStatus cpmtypes.Status, outp
 		stderrErr error
 	)
 
-	// Capture enough stdout to honor the configured max_output_length, bounded
-	// by a hard safety ceiling. Previously this was a fixed 4 KiB buffer that
-	// silently truncated plugins configured with a larger max_output_length.
-	stdoutCapture := int64(*p.config.PluginGlobalConfig.MaxOutputLength)
-	if stdoutCapture > maxCustomPluginStdoutCeilingBytes {
-		stdoutCapture = maxCustomPluginStdoutCeilingBytes
-	}
+	stdoutBytes := int64(max(minCustomPluginStdoutBytes, *p.config.PluginGlobalConfig.MaxOutputLength))
 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		stdout, stdoutErr = readFromReader(stdoutPipe, stdoutCapture)
+		stdout, stdoutErr = readFromReader(stdoutPipe, stdoutBytes)
 	}()
 	go func() {
 		defer wg.Done()
