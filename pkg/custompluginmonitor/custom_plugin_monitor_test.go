@@ -635,6 +635,7 @@ func TestPluginOutcomesInMixedConfiguration(t *testing.T) {
 		reason      string
 		condition   types.ConditionStatus
 		shortOutput bool
+		command     string
 	}{
 		{name: "success", script: "ok", condition: types.False},
 		{name: "fault", script: "non-ok", reason: testTempReason, condition: types.True},
@@ -643,13 +644,25 @@ func TestPluginOutcomesInMixedConfiguration(t *testing.T) {
 		{name: "execution failure", script: "non-executable", reason: "PluginUnknown", condition: types.Unknown},
 		{name: "deadline", script: "sleep-3-second-with-ok-exit-status", reason: "PluginTimeout", condition: types.Unknown},
 		{name: "deadline with truncated output", script: "sleep-3-second-with-ok-exit-status", reason: "PluginTimeout", condition: types.Unknown, shortOutput: true},
+		{name: "fault with background process holding output open", command: "sleep 2 & echo NonOK; exit 1", reason: testTempReason, condition: types.True},
+		{name: "fault with background process and truncated output", command: "sleep 2 & echo NonOK; exit 1", reason: testTempReason, condition: types.True, shortOutput: true},
+		{name: "deadline before fault exit", command: "echo NonOK; sleep 2; exit 1", reason: "PluginTimeout", condition: types.Unknown},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.command != "" && runtime.GOOS == "windows" {
+				t.Skip("POSIX shell reproduction")
+			}
 			timeout := "100ms"
 			rules := []*cpmtypes.CustomRule{
 				{Type: types.Temp, Reason: testTempReason, Path: testPluginScript(test.script), TimeoutString: &timeout},
 				{Type: types.Perm, Condition: testCondition, Reason: testProblemReason, Path: testPluginScript(test.script), TimeoutString: &timeout},
+			}
+			if test.command != "" {
+				for _, rule := range rules {
+					rule.Path = "/bin/sh"
+					rule.Args = []string{"-c", test.command}
+				}
 			}
 			c := newTestMonitor(t, testOptions{
 				defaultConditions: defaultTestConditions(),
@@ -684,6 +697,10 @@ func TestPluginOutcomesInMixedConfiguration(t *testing.T) {
 					if test.condition == types.Unknown {
 						assert.Contains(t, got.Events[0].Message, result.Rule.Path)
 						assert.Contains(t, got.Events[0].Message, testTempReason)
+					} else if test.shortOutput {
+						assert.Equal(t, result.Message, got.Events[0].Message)
+					} else if test.command != "" {
+						assert.Contains(t, got.Events[0].Message, "NonOK")
 					} else {
 						assert.Equal(t, "NonOK", got.Events[0].Message)
 					}

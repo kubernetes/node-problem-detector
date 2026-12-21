@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -337,12 +338,15 @@ func (p *Plugin) run(rule cpmtypes.CustomRule) (exitStatus cpmtypes.Status, outp
 		output = output[:*p.config.PluginGlobalConfig.MaxOutputLength]
 	}
 
-	if cmdKilled {
+	exitCode := cmd.ProcessState.Sys().(syscall.WaitStatus).ExitStatus()
+	// A plugin may have already reported a fault while a descendant keeps its
+	// output pipes open until the deadline. Preserve that confirmed result.
+	// Windows termination can itself produce exit code 1.
+	if cmdKilled && (exitCode != 1 || runtime.GOOS == "windows") {
 		logPluginStderr(rule, string(stderr), 0)
 		return cpmtypes.Timeout, output
 	}
 
-	exitCode := cmd.ProcessState.Sys().(syscall.WaitStatus).ExitStatus()
 	switch exitCode {
 	case 0:
 		logPluginStderr(rule, string(stderr), 3)
