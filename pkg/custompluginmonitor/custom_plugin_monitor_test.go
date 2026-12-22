@@ -38,6 +38,7 @@ import (
 )
 
 const (
+	testWindows        = "windows"
 	testSource         = "cpm-test"
 	testConfigPath     = "test-config-path"
 	testCondition      = "TestCondition"
@@ -118,7 +119,7 @@ func newTestMonitor(t *testing.T, o testOptions) *customPluginMonitor {
 // testPluginScript returns the path of a script in the plugin package's test data.
 func testPluginScript(name string) string {
 	ext := "sh"
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == testWindows {
 		ext = "cmd"
 	}
 	return filepath.Join("plugin", "test-data", name+"."+ext)
@@ -650,7 +651,7 @@ func TestPluginOutcomesInMixedConfiguration(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if test.command != "" && runtime.GOOS == "windows" {
+			if test.command != "" && runtime.GOOS == testWindows {
 				t.Skip("POSIX shell reproduction")
 			}
 			timeout := "100ms"
@@ -717,6 +718,77 @@ func TestPluginOutcomesInMixedConfiguration(t *testing.T) {
 						assert.Equal(t, types.Info, got.Events[0].Severity)
 						assert.NotEqual(t, testProblemReason, got.Events[0].Reason)
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsPluginOutcomeHelper(t *testing.T) {
+	if runtime.GOOS != testWindows || len(os.Args) < 2 {
+		return
+	}
+	switch os.Args[len(os.Args)-1] {
+	case "npd-helper-fault":
+		os.Exit(1)
+	case "npd-helper-deadline":
+		time.Sleep(30 * time.Second)
+		os.Exit(1)
+	}
+}
+
+func TestWindowsPluginDeadlineReporting(t *testing.T) {
+	if runtime.GOOS != testWindows {
+		t.Skip("requires Windows process termination")
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name       string
+		mode       string
+		exitStatus cpmtypes.Status
+		reason     string
+		condition  types.ConditionStatus
+	}{
+		{name: "completed fault", mode: "npd-helper-fault", exitStatus: cpmtypes.NonOK, reason: testTempReason, condition: types.True},
+		{name: "runner deadline", mode: "npd-helper-deadline", exitStatus: cpmtypes.Timeout, reason: "PluginTimeout", condition: types.Unknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			timeout := "1s"
+			rules := []*cpmtypes.CustomRule{
+				{Type: types.Temp, Reason: testTempReason},
+				{Type: types.Perm, Condition: testCondition, Reason: testProblemReason},
+			}
+			for _, rule := range rules {
+				rule.Path = executable
+				rule.Args = []string{"-test.run=^TestWindowsPluginOutcomeHelper$", "--", test.mode}
+				rule.TimeoutString = &timeout
+			}
+			c := newTestMonitor(t, testOptions{defaultConditions: defaultTestConditions(), rules: rules})
+			// A deadline must also clear an existing True assertion to Unknown,
+			// rather than leaving a previously detected fault asserted.
+			c.generateStatus(permResult(cpmtypes.NonOK, testProblemReason, "previous fault"))
+			go c.plugin.Run()
+			t.Cleanup(c.plugin.Stop)
+			for range rules {
+				select {
+				case result := <-c.plugin.GetResultChan():
+					assert.Equal(t, test.exitStatus, result.ExitStatus)
+					status := c.generateStatus(result)
+					if result.Rule.Type == types.Temp {
+						require.Len(t, status.Events, 1)
+						assert.Equal(t, test.reason, status.Events[0].Reason)
+						assert.Equal(t, types.Warn, status.Events[0].Severity)
+					} else {
+						assert.Equal(t, test.condition, status.Conditions[1].Status)
+						if test.condition == types.Unknown {
+							assert.Equal(t, testConditionOK, status.Conditions[1].Reason)
+							require.Len(t, status.Events, 1)
+							assert.Equal(t, types.Info, status.Events[0].Severity)
+						}
+					}
+				case <-time.After(testWait):
+					t.Fatal("timed out waiting for Windows plugin result")
 				}
 			}
 		})
