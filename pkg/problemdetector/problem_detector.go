@@ -48,27 +48,27 @@ func NewProblemDetector(monitors []types.Monitor, exporters []types.Exporter) Pr
 func (p *problemDetector) Run(ctx context.Context) error {
 	// Start the log monitors one by one.
 	var chans []<-chan *types.Status
-	failureCount := 0
+	var started []types.Monitor
 	for _, m := range p.monitors {
 		ch, err := m.Start()
 		if err != nil {
 			// Do not return error and keep on trying the following config files.
 			klog.Errorf("Failed to start problem daemon %v: %v", m, err)
-			failureCount++
 			continue
 		}
+		started = append(started, m)
 		if ch != nil {
 			chans = append(chans, ch)
 		}
 	}
-	allMonitors := p.monitors
 
-	if len(allMonitors) == failureCount {
+	if len(started) == 0 {
 		return fmt.Errorf("no problem daemon is successfully setup")
 	}
 
+	// Stop waits for the goroutine that Start creates. A monitor that failed to start has none.
 	defer func() {
-		for _, m := range allMonitors {
+		for _, m := range started {
 			m.Stop()
 		}
 	}()
