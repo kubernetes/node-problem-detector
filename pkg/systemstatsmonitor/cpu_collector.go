@@ -17,6 +17,7 @@ limitations under the License.
 package systemstatsmonitor
 
 import (
+	"github.com/prometheus/procfs"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"k8s.io/klog/v2"
 
@@ -49,7 +50,10 @@ type cpuCollector struct {
 	config   *ssmtypes.CPUStatsConfig
 	procPath string
 
-	lastUsageTime map[string]float64
+	lastUsageTime       map[string]float64
+	lastProcessesTotal  uint64
+	lastInterruptsTotal uint64
+	lastCPUStat         map[int64]procfs.CPUStat
 }
 
 func NewCPUCollectorOrDie(cpuConfig *ssmtypes.CPUStatsConfig, procPath string) *cpuCollector {
@@ -170,6 +174,7 @@ func NewCPUCollectorOrDie(cpuConfig *ssmtypes.CPUStatsConfig, procPath string) *
 	}
 
 	cc.lastUsageTime = make(map[string]float64)
+	cc.lastCPUStat = make(map[int64]procfs.CPUStat)
 
 	return &cc
 }

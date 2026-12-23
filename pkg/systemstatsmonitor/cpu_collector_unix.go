@@ -81,9 +81,10 @@ func (cc *cpuCollector) recordSystemStats() {
 	}
 
 	if cc.mSystemProcessesTotal != nil {
-		if err := cc.mSystemProcessesTotal.Record(map[string]string{}, int64(stats.ProcessCreated)); err != nil {
+		if err := cc.mSystemProcessesTotal.Record(map[string]string{}, int64(increase(stats.ProcessCreated, cc.lastProcessesTotal))); err != nil {
 			klog.Errorf("Failed to record system processes total: %v", err)
 		}
+		cc.lastProcessesTotal = stats.ProcessCreated
 	}
 
 	if cc.mSystemProcsRunning != nil {
@@ -99,56 +100,59 @@ func (cc *cpuCollector) recordSystemStats() {
 	}
 
 	if cc.mSystemInterruptsTotal != nil {
-		if err := cc.mSystemInterruptsTotal.Record(map[string]string{}, int64(stats.IRQTotal)); err != nil {
+		if err := cc.mSystemInterruptsTotal.Record(map[string]string{}, int64(increase(stats.IRQTotal, cc.lastInterruptsTotal))); err != nil {
 			klog.Errorf("Failed to record system interrupts total: %v", err)
 		}
+		cc.lastInterruptsTotal = stats.IRQTotal
 	}
 
 	if cc.mSystemCPUStat != nil {
 		for i, c := range stats.CPU {
+			last := cc.lastCPUStat[i]
 			tags := map[string]string{}
 			tags[cpuLabel] = fmt.Sprintf("cpu%d", i)
 
 			tags[stageLabel] = "user"
-			if err := cc.mSystemCPUStat.Record(tags, c.User); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.User, last.User)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for user: %v", err)
 			}
 			tags[stageLabel] = "nice"
-			if err := cc.mSystemCPUStat.Record(tags, c.Nice); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.Nice, last.Nice)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for nice: %v", err)
 			}
 			tags[stageLabel] = "system"
-			if err := cc.mSystemCPUStat.Record(tags, c.System); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.System, last.System)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for system: %v", err)
 			}
 			tags[stageLabel] = "idle"
-			if err := cc.mSystemCPUStat.Record(tags, c.Idle); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.Idle, last.Idle)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for idle: %v", err)
 			}
 			tags[stageLabel] = "iowait"
-			if err := cc.mSystemCPUStat.Record(tags, c.Iowait); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.Iowait, last.Iowait)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for iowait: %v", err)
 			}
 			tags[stageLabel] = "iRQ"
-			if err := cc.mSystemCPUStat.Record(tags, c.IRQ); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.IRQ, last.IRQ)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for iRQ: %v", err)
 			}
 			tags[stageLabel] = "softIRQ"
-			if err := cc.mSystemCPUStat.Record(tags, c.SoftIRQ); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.SoftIRQ, last.SoftIRQ)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for softIRQ: %v", err)
 			}
 			tags[stageLabel] = "steal"
-			if err := cc.mSystemCPUStat.Record(tags, c.Steal); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.Steal, last.Steal)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for steal: %v", err)
 			}
 			tags[stageLabel] = "guest"
-			if err := cc.mSystemCPUStat.Record(tags, c.Guest); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.Guest, last.Guest)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for guest: %v", err)
 			}
 			tags[stageLabel] = "guestNice"
-			if err := cc.mSystemCPUStat.Record(tags, c.GuestNice); err != nil {
+			if err := cc.mSystemCPUStat.Record(tags, increase(c.GuestNice, last.GuestNice)); err != nil {
 				klog.Errorf("Failed to record system cpu stat for guestNice: %v", err)
 			}
+			cc.lastCPUStat[i] = c
 		}
 	}
 }
