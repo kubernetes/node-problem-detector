@@ -150,3 +150,13 @@ func (ssm *systemStatsMonitor) Stop() {
 	klog.Infof("Stop system stats monitor %s", ssm.configPath)
 	ssm.tomb.Stop()
 }
+
+// increase returns how much a kernel counter went up since the last collection.
+// The kernel can lower a counter, for example iowait, or the counters of a network
+// interface that restarts. That counts as no increase.
+func increase[T int64 | uint64 | float64](current, last T) T {
+	if current < last {
+		return 0
+	}
+	return current - last
+}

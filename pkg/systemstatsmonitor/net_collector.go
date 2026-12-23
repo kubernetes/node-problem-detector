@@ -37,9 +37,14 @@ type netCollector struct {
 	config   *ssmtypes.NetStatsConfig
 	procPath string
 	recorder *ifaceStatRecorder
+
+	// lastStats also keeps interfaces that are missing now, because they can come back.
+	lastStats map[string]procfs.NetDevLine
 }
 
 func (nc *netCollector) initOrDie() {
+	nc.lastStats = make(map[string]procfs.NetDevLine)
+
 	nc.mustRegisterMetric(
 		metrics.NetDevRxBytes,
 		"Cumulative count of bytes received.",
@@ -239,7 +244,8 @@ func (nc *netCollector) recordNetDev() {
 		tags := map[string]string{}
 		tags[interfaceNameLabel] = iface
 
-		nc.recorder.RecordWithSameTags(ifaceStats, tags)
+		nc.recorder.RecordWithSameTags(ifaceStats, nc.lastStats[iface], tags)
+		nc.lastStats[iface] = ifaceStats
 	}
 }
 
@@ -283,10 +289,11 @@ func (r *ifaceStatRecorder) Register(metricID metrics.MetricID, viewName string,
 	return nil
 }
 
-func (r ifaceStatRecorder) RecordWithSameTags(stat procfs.NetDevLine, tags map[string]string) {
+// RecordWithSameTags records the increase of each metric from lastStat to stat.
+func (r ifaceStatRecorder) RecordWithSameTags(stat, lastStat procfs.NetDevLine, tags map[string]string) {
 	// Range all registered collector and record its measurement with same tags
 	for metricID, collector := range r.collectors {
-		measurement := collector.exporter(stat)
+		measurement := increase(collector.exporter(stat), collector.exporter(lastStat))
 		if err := collector.metric.Record(tags, measurement); err != nil {
 			klog.Errorf("Failed to record metric %q: %v", metricID, err)
 		}

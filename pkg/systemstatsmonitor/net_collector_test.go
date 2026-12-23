@@ -184,3 +184,50 @@ func TestCollect(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectRepeated(t *testing.T) {
+	t.Parallel()
+	const header = `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+`
+	procDir := t.TempDir()
+	if err := os.Mkdir(path.Join(procDir, "net"), 0o777); err != nil {
+		t.Fatalf("Failed to create net directory: %v", err)
+	}
+	nc := &netCollector{
+		config:   &ssmtypes.NetStatsConfig{MetricsConfigs: defaultMetricsConfig},
+		procPath: procDir,
+		recorder: newIfaceStatRecorder(newFakeInt64Metric),
+	}
+	nc.initOrDie()
+
+	// Each step is one collection.
+	for _, step := range []struct {
+		name         string
+		ifaceLine    string
+		wantRxBytes  int64
+		wantRxErrors int64
+	}{
+		{"first collection", "eth0: 1000 10 7 0 0 0 0 0 0 0 0 0 0 0 0 0\n", 1000, 7},
+		{"no traffic", "eth0: 1000 10 7 0 0 0 0 0 0 0 0 0 0 0 0 0\n", 1000, 7},
+		{"more bytes, no new errors", "eth0: 1500 15 7 0 0 0 0 0 0 0 0 0 0 0 0 0\n", 1500, 7},
+		{"interface missing", "", 1500, 7},
+		{"interface back", "eth0: 1600 16 7 0 0 0 0 0 0 0 0 0 0 0 0 0\n", 1600, 7},
+		{"counters restarted", "eth0: 200 2 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n", 1600, 7},
+		{"traffic after the restart", "eth0: 300 3 2 0 0 0 0 0 0 0 0 0 0 0 0 0\n", 1700, 8},
+	} {
+		if err := os.WriteFile(path.Join(procDir, "net", "dev"), []byte(header+step.ifaceLine), 0o600); err != nil {
+			t.Fatalf("Failed to write net/dev: %v", err)
+		}
+		nc.collect()
+		for metricID, want := range map[metrics.MetricID]int64{
+			metrics.NetDevRxBytes:  step.wantRxBytes,
+			metrics.NetDevRxErrors: step.wantRxErrors,
+		} {
+			metric := nc.recorder.collectors[metricID].metric.(*metrics.FakeInt64Metric)
+			if got := metric.GetTotalValue(map[string]string{interfaceNameLabel: "eth0"}); got != want {
+				t.Errorf("%s: metric %q: expected %d, got %d", step.name, metricID, want, got)
+			}
+		}
+	}
+}
