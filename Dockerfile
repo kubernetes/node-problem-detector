@@ -5,7 +5,7 @@
 # Must override builder-base, not builder, since the latter is referred to later in the file and so must not be
 # directly replaced. See here, and note that "stage" parameter mentioned there has been renamed to
 # "build-context": https://github.com/docker/buildx/pull/904#issuecomment-1005871838
-FROM golang:1.27.5-bookworm AS builder-base
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS builder-base
 FROM --platform=$BUILDPLATFORM builder-base AS builder
 
 ARG TARGETARCH
@@ -14,7 +14,7 @@ ENV GOPATH=/gopath/
 ENV PATH=$GOPATH/bin:$PATH
 RUN go version
 
-RUN apt-get update --fix-missing && apt-get --yes install libsystemd-dev
+RUN apt-get update --fix-missing && apt-get --yes install libsystemd-dev gcc-aarch64-linux-gnu gcc-x86-64-linux-gnu
 
 COPY . /src/
 WORKDIR /src
