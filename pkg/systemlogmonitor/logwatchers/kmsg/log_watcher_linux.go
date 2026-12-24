@@ -140,11 +140,17 @@ func (k *kernelLogWatcher) watchLoop() {
 				continue
 			}
 
+			// The kernel adds lines like " SUBSYSTEM=pci" and " DEVICE=+pci:0000:4b:00.0"
+			// after the text of a device driver message. Keep only the text, because
+			// patterns must match to its end. The kernel escapes newlines inside the
+			// text, so this never cuts it short.
+			text, _, _ := strings.Cut(msg.Message, "\n ")
+
 			// The consumer stops draining logCh before calling Stop(), so a
 			// plain send on a full channel could block forever and deadlock Stop().
 			select {
 			case k.logCh <- &logtypes.Log{
-				Message:   strings.TrimSpace(msg.Message),
+				Message:   strings.TrimSpace(text),
 				Timestamp: msg.Timestamp,
 			}:
 			case <-k.tomb.Stopping():
