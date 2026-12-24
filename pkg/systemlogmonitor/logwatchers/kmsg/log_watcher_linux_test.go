@@ -589,6 +589,21 @@ func TestWatcherProcessesMessageContent(t *testing.T) {
 			},
 			expected: []string{"message with spaces", "tabbed message", "newlines"},
 		},
+		{
+			name: "drops only the device lines of a driver message",
+			kmsgs: []kmsgparser.Message{
+				{Message: "mlx5_core 0000:4b:00.0 enp75s0np0: Link down\n SUBSYSTEM=pci\n DEVICE=+pci:0000:4b:00.0\n", Timestamp: now},
+				{Message: "\n SUBSYSTEM=pci\n DEVICE=+pci:0000:4b:00.0\n", Timestamp: now},
+				{Message: "app: SUBSYSTEM=foo DEVICE=bar failed\n", Timestamp: now},
+				{Message: `first\x0a second` + "\n", Timestamp: now},
+			},
+			expected: []string{
+				"mlx5_core 0000:4b:00.0 enp75s0np0: Link down",
+				"",
+				"app: SUBSYSTEM=foo DEVICE=bar failed",
+				`first\x0a second`,
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -612,6 +627,11 @@ func TestWatcherProcessesMessageContent(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatalf("timeout waiting for message %q", want)
 				}
+			}
+			select {
+			case got := <-logCh:
+				t.Errorf("unexpected extra message %q", got.Message)
+			case <-time.After(100 * time.Millisecond):
 			}
 		})
 	}
