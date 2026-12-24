@@ -32,6 +32,11 @@ data:
             },
             {
                 "type": "temporary",
+                "reason": "SoftLockup",
+                "pattern": "BUG: soft lockup - CPU#\\d+ stuck for \\d+s!.*"
+            },
+            {
+                "type": "temporary",
                 "reason": "UnregisterNetDevice",
                 "pattern": "unregister_netdevice: waiting for \\w+ to become free. Usage count = \\d+"
             },

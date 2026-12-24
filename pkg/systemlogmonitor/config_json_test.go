@@ -123,3 +123,32 @@ func TestKernelMonitorArpCacheOverflowRule(t *testing.T) {
 		})
 	}
 }
+
+func TestKernelMonitorSoftLockupRule(t *testing.T) {
+	for _, filename := range []string{"kernel-monitor.json", "kernel-monitor-filelog.json"} {
+		t.Run(filename, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("..", "..", "config", filename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg MonitorConfig
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			for _, rule := range cfg.Rules {
+				if rule.Reason != "SoftLockup" {
+					continue
+				}
+				assert.Equal(t, types.Temp, rule.Type)
+				pattern, err := CompilePattern(rule.Pattern)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assert.True(t, pattern.regexp.MatchString("watchdog: BUG: soft lockup - CPU#12 stuck for 26s! [kworker/12:1:1234]"))
+				assert.False(t, pattern.regexp.MatchString("watchdog: Watchdog detected hard LOCKUP on cpu 12"))
+				return
+			}
+			t.Fatal("missing SoftLockup rule")
+		})
+	}
+}
