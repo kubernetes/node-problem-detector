@@ -24,16 +24,6 @@ import (
 	"k8s.io/node-problem-detector/pkg/util/metrics"
 )
 
-// clockTick is the ratio between 1 second and 1 USER_HZ (a clock tick).
-//
-// CLK_TCK is 100 in most architectures. If NPD ever runs on a super special architecture,
-// we can work out a way to detect the clock tick on that architecture (might require
-// cross-compilation with C library or parsing kernel ABIs). For now, it's not worth the
-// complexity.
-//
-// See documentation at http://man7.org/linux/man-pages/man5/proc.5.html
-const clockTick float64 = 100.0
-
 type cpuCollector struct {
 	mRunnableTaskCount     *metrics.Float64Metric
 	mUsageTime             *metrics.Float64Metric
@@ -187,55 +177,55 @@ func (cc *cpuCollector) recordUsage() {
 	}
 	timersStat := timersStats[0]
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "user"}, clockTick*timersStat.User-cc.lastUsageTime["user"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "user"}, timersStat.User-cc.lastUsageTime["user"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for user: %v", err)
 	}
-	cc.lastUsageTime["user"] = clockTick * timersStat.User
+	cc.lastUsageTime["user"] = timersStat.User
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "system"}, clockTick*timersStat.System-cc.lastUsageTime["system"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "system"}, timersStat.System-cc.lastUsageTime["system"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for system: %v", err)
 	}
-	cc.lastUsageTime["system"] = clockTick * timersStat.System
+	cc.lastUsageTime["system"] = timersStat.System
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "idle"}, clockTick*timersStat.Idle-cc.lastUsageTime["idle"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "idle"}, timersStat.Idle-cc.lastUsageTime["idle"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for idle: %v", err)
 	}
-	cc.lastUsageTime["idle"] = clockTick * timersStat.Idle
+	cc.lastUsageTime["idle"] = timersStat.Idle
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "nice"}, clockTick*timersStat.Nice-cc.lastUsageTime["nice"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "nice"}, timersStat.Nice-cc.lastUsageTime["nice"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for nice: %v", err)
 	}
-	cc.lastUsageTime["nice"] = clockTick * timersStat.Nice
+	cc.lastUsageTime["nice"] = timersStat.Nice
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "iowait"}, clockTick*timersStat.Iowait-cc.lastUsageTime["iowait"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "iowait"}, timersStat.Iowait-cc.lastUsageTime["iowait"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for iowait: %v", err)
 	}
-	cc.lastUsageTime["iowait"] = clockTick * timersStat.Iowait
+	cc.lastUsageTime["iowait"] = timersStat.Iowait
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "irq"}, clockTick*timersStat.Irq-cc.lastUsageTime["irq"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "irq"}, timersStat.Irq-cc.lastUsageTime["irq"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for irq: %v", err)
 	}
-	cc.lastUsageTime["irq"] = clockTick * timersStat.Irq
+	cc.lastUsageTime["irq"] = timersStat.Irq
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "softirq"}, clockTick*timersStat.Softirq-cc.lastUsageTime["softirq"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "softirq"}, timersStat.Softirq-cc.lastUsageTime["softirq"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for softirq: %v", err)
 	}
-	cc.lastUsageTime["softirq"] = clockTick * timersStat.Softirq
+	cc.lastUsageTime["softirq"] = timersStat.Softirq
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "steal"}, clockTick*timersStat.Steal-cc.lastUsageTime["steal"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "steal"}, timersStat.Steal-cc.lastUsageTime["steal"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for steal: %v", err)
 	}
-	cc.lastUsageTime["steal"] = clockTick * timersStat.Steal
+	cc.lastUsageTime["steal"] = timersStat.Steal
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "guest"}, clockTick*timersStat.Guest-cc.lastUsageTime["guest"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "guest"}, timersStat.Guest-cc.lastUsageTime["guest"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for guest: %v", err)
 	}
-	cc.lastUsageTime["guest"] = clockTick * timersStat.Guest
+	cc.lastUsageTime["guest"] = timersStat.Guest
 
-	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "guest_nice"}, clockTick*timersStat.GuestNice-cc.lastUsageTime["guest_nice"]); err != nil {
+	if err := cc.mUsageTime.Record(map[string]string{stateLabel: "guest_nice"}, timersStat.GuestNice-cc.lastUsageTime["guest_nice"]); err != nil {
 		klog.Errorf("Failed to record cpu usage time for guest_nice: %v", err)
 	}
-	cc.lastUsageTime["guest_nice"] = clockTick * timersStat.GuestNice
+	cc.lastUsageTime["guest_nice"] = timersStat.GuestNice
 }
 
 func (cc *cpuCollector) collect() {
