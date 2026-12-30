@@ -19,7 +19,9 @@ package filelog
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +70,14 @@ var _ types.WatcherCreateFunc = NewSyslogWatcherOrDie
 
 // Watch starts the filelog watcher.
 func (s *filelogWatcher) Watch() (<-chan *logtypes.Log, error) {
+	limit := defaultMaxLineBytes
+	if raw, ok := s.cfg.PluginConfig["maxLineBytes"]; ok {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("filelog maxLineBytes must be a positive integer, got %q", raw)
+		}
+		limit = n
+	}
 	r, err := getLogReader(s.cfg.LogPath)
 	if err != nil {
 		return nil, err
@@ -75,7 +85,7 @@ func (s *filelogWatcher) Watch() (<-chan *logtypes.Log, error) {
 	s.reader = bufio.NewReader(r)
 	s.closer = r
 	klog.Info("Start watching filelog")
-	go s.watchLoop()
+	go s.watchLoop(limit)
 	return s.logCh, nil
 }
 
@@ -88,8 +98,45 @@ func (s *filelogWatcher) Stop() {
 // poll for pod change after reading to the end.
 const watchPollInterval = 500 * time.Millisecond
 
+const defaultMaxLineBytes = 1 << 20
+
+// lineBuffer retains partial records across EOF polls. Once oversized, a
+// record must be discarded through its newline, even if the file grows later.
+type lineBuffer struct {
+	data        bytes.Buffer
+	limit       int
+	discard     bool
+	nextWarning time.Time
+}
+
+func (b *lineBuffer) consume(fragment []byte, complete bool) (string, bool) {
+	size := len(fragment)
+	if complete {
+		size-- // ReadSlice includes the delimiter.
+	}
+	if !b.discard && size > b.limit-b.data.Len() {
+		b.data.Reset()
+		b.discard = true
+		if now := time.Now(); !now.Before(b.nextWarning) {
+			klog.Warningf("Skipping filelog record larger than %d bytes", b.limit)
+			b.nextWarning = now.Add(time.Minute)
+		}
+	}
+	if b.discard {
+		b.discard = !complete
+		return "", false
+	}
+	b.data.Write(fragment)
+	if !complete {
+		return "", false
+	}
+	line := b.data.String()
+	b.data.Reset()
+	return line, true
+}
+
 // watchLoop is the main watch loop of filelog watcher.
-func (s *filelogWatcher) watchLoop() {
+func (s *filelogWatcher) watchLoop(limit int) {
 	defer func() {
 		if err := s.closer.Close(); err != nil {
 			klog.Errorf("Failed to close log file: %v", err)
@@ -97,7 +144,7 @@ func (s *filelogWatcher) watchLoop() {
 		close(s.logCh)
 		s.tomb.Done()
 	}()
-	var buffer bytes.Buffer
+	buffer := lineBuffer{limit: limit}
 	for {
 		select {
 		case <-s.tomb.Stopping():
@@ -106,18 +153,19 @@ func (s *filelogWatcher) watchLoop() {
 		default:
 		}
 
-		line, err := s.reader.ReadString('\n')
-		if err != nil && err != io.EOF {
+		fragment, err := s.reader.ReadSlice('\n')
+		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
 			klog.Errorf("Exiting filelog watch with error: %v", err)
 			return
 		}
-		buffer.WriteString(line)
+		line, ready := buffer.consume(fragment, err == nil)
 		if err == io.EOF {
 			time.Sleep(watchPollInterval)
 			continue
 		}
-		line = buffer.String()
-		buffer.Reset()
+		if !ready {
+			continue
+		}
 		if s.filterSkipList(line) {
 			continue
 		}
