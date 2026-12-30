@@ -17,8 +17,13 @@ limitations under the License.
 package filelog
 
 import (
+	"bufio"
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -248,5 +253,67 @@ func TestFilterSkipList(t *testing.T) {
 		if s.filterSkipList(test.log) != test.expect {
 			t.Errorf("test case %d: expect %v but got %v", i, test.expect, s.filterSkipList(test.log))
 		}
+	}
+}
+
+func TestLineBuffer(t *testing.T) {
+	// A small reader forces multiple ErrBufferFull fragments per record.
+	var input bytes.Buffer
+	reader := bufio.NewReaderSize(&input, 16)
+	buf := lineBuffer{limit: 32}
+	var got []string
+	poll := func(data string) {
+		input.WriteString(data)
+		for {
+			part, err := reader.ReadSlice('\n')
+			if line, ok := buf.consume(part, err == nil); ok {
+				got = append(got, line)
+			}
+			require.LessOrEqual(t, buf.data.Len(), buf.limit)
+			if err == io.EOF {
+				return
+			}
+			if err != nil {
+				require.ErrorIs(t, err, bufio.ErrBufferFull)
+			}
+		}
+	}
+
+	poll(strings.Repeat("a", 32))
+	poll("\n" + strings.Repeat("b", 33))
+	require.True(t, buf.discard)
+	poll("")
+	poll(strings.Repeat("c", 128))
+	poll("suffix\nvalid\n" + strings.Repeat("d", 33) + "\n\nend")
+	poll("\n")
+	assert.Equal(t, []string{strings.Repeat("a", 32) + "\n", "valid\n", "\n", "end\n"}, got)
+}
+
+func TestInvalidMaxLineBytes(t *testing.T) {
+	for _, value := range []string{"", "0", "-1", "abc"} {
+		w := &filelogWatcher{cfg: types.WatcherConfig{PluginConfig: map[string]string{"maxLineBytes": value}}}
+		_, err := w.Watch()
+		require.ErrorContains(t, err, "maxLineBytes")
+	}
+}
+
+func TestWatchDropsOversizedLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.log")
+	cfg := getTestPluginConfig()
+	line := time.Now().Format("Jan _2 15:04:05") + " kernel: [1.0] next"
+	cfg["maxLineBytes"] = strconv.Itoa(len(line))
+	require.NoError(t, os.WriteFile(path, []byte(line+"x\n"+line+"\n"), 0o600))
+	w := NewSyslogWatcherOrDie(types.WatcherConfig{
+		Plugin: "filelog", PluginConfig: cfg, LogPath: path, Lookback: "5m",
+	})
+	logs, err := w.Watch()
+	require.NoError(t, err)
+	defer w.Stop()
+	select {
+	case got := <-logs:
+		require.NotNil(t, got)
+		assert.Equal(t, "next", got.Message)
+	case <-time.After(5 * time.Second):
+		t.Fatal("valid record after oversized line was lost")
 	}
 }

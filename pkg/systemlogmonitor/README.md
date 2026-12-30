@@ -68,6 +68,10 @@ Log watcher specific configurations are configured in `pluginConfig`.
   * message: The regular expression used to match message in the log line.
     Submatch is supported, but only the last result will be used as the actual
     message.
+  * maxLineBytes: Optional positive integer string, default "1048576" (1 MiB).
+    The limit excludes the newline. The watcher skips an oversized line through
+    its next newline, even across end-of-file polls, and logs a warning at most
+    once per minute per watcher.
   * timestampFormat: The format of the timestamp. The format string is the time
     `2006-01-02T15:04:05Z07:00` in the expected format. (See
     [golang timestamp format](https://golang.org/pkg/time/#pkg-constants))
